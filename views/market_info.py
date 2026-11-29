@@ -21,7 +21,7 @@ from core.investor_type_collector import sync_jpx_investor_type_data
 from utils.ui_components import card_container, render_card_header, build_status_badge
 from utils.plotting import (
     _to_lwc_time,
-    _lwc_base_options, 
+    _lwc_base_options,
     render_lwc_dual_line_chart,
     render_lwc_area_chart,
     render_lwc_histogram_chart,
@@ -113,7 +113,7 @@ def fetch_sinyou_data() -> pd.DataFrame:
                 loss_rate = float(r[7]) if r[7] != "" and not pd.isna(r[7]) else np.nan
                 margin_ratio = float(r[8]) if r[8] != "" and not pd.isna(r[8]) else np.nan
                 data.append({
-                    'Date': pd.to_datetime(r[0], unit='ms'),
+                    'Date': pd.to_datetime(r[0], unit='ms', utc=True).tz_convert('Asia/Tokyo').tz_localize(None),
                     'Nikkei225': float(r[1]) if r[1] != "" else np.nan,
                     'Sell(M-yen)': int(str(r[4]).replace(',', '')),
                     'Buy(M-yen)': int(str(r[6]).replace(',', '')),
@@ -122,8 +122,7 @@ def fetch_sinyou_data() -> pd.DataFrame:
                 })
         df = pd.DataFrame(data)
         if not df.empty:
-            df['Date'] = df['Date'].dt.tz_localize(None)
-            df = df.sort_values('Date').reset_index(drop=True)
+            df = df.dropna(subset=['Date']).sort_values('Date').reset_index(drop=True)
         return df
     except Exception:
         return pd.DataFrame()
@@ -179,15 +178,14 @@ def fetch_saitei_data() -> pd.DataFrame:
         for r in raw:
             if len(r) >= 9 and r[7] != "" and r[8] != "":
                 data.append({
-                    'Date': pd.to_datetime(r[0], unit='ms'),
+                    'Date': pd.to_datetime(r[0], unit='ms', utc=True).tz_convert('Asia/Tokyo').tz_localize(None),
                     'Nikkei225': float(r[1]) if r[1] != "" else np.nan,
                     'Sell(Oku-yen)': parse_saitei_amount(r[7]),
                     'Buy(Oku-yen)': parse_saitei_amount(r[8])
                 })
         df = pd.DataFrame(data)
         if not df.empty:
-            df['Date'] = df['Date'].dt.tz_localize(None).dropna()
-            df = df.sort_values('Date').reset_index(drop=True)
+            df = df.dropna(subset=['Date']).sort_values('Date').reset_index(drop=True)
         return df
     except Exception:
         return pd.DataFrame()
@@ -356,125 +354,152 @@ df_nk = macro_data.get("^N225", pd.DataFrame())
 saitei_df = st.session_state.saitei_df
 inv_df = st.session_state.investor_type_df
 
-with card_container(border=True):
-    # ■ 上段：日経平均株価 (LWCライン / SMA 25, 75, 200)
-    if not df_nk.empty:
-        df_nk_filtered = df_nk[df_nk["date"] >= start_dt].copy()
-        nk_latest = df_nk_filtered.iloc[-1]["close"]
-        nk_prev = df_nk_filtered.iloc[-2]["close"] if len(df_nk_filtered) > 1 else nk_latest
-        nk_mom = ((nk_latest - nk_prev) / nk_prev) * 100.0
+col_l1_1, col_l1_2, col_l1_3 = st.columns(3)
 
-        render_card_header(
-            title="日経平均株価（終値 ＆ 移動平均線 25 / 75 / 200）",
-            mom_value=nk_mom,
-            mom_sub_text=f"前日比: {nk_latest - nk_prev:+,.1f} 円",
-            badge_html=f"<span style='color:#ffa726;'>現在値: <b>¥{nk_latest:,.1f}</b></span>"
-        )
-        
-        times_nk = _to_lwc_time(df_nk_filtered["date"])
-        data_nk = [{"time": t, "value": round(float(v), 2)} for t, v in zip(times_nk, df_nk_filtered["close"])]
-        data_sma25 = [{"time": t, "value": round(float(v), 2)} for t, v in zip(times_nk, df_nk_filtered["sma25"]) if not pd.isna(v)]
-        data_sma75 = [{"time": t, "value": round(float(v), 2)} for t, v in zip(times_nk, df_nk_filtered["sma75"]) if not pd.isna(v)]
-        data_sma200 = [{"time": t, "value": round(float(v), 2)} for t, v in zip(times_nk, df_nk_filtered["sma200"]) if not pd.isna(v)]
+# ■ 1列目：日経平均株価 (LWCライン / SMA 25, 75, 200)
+with col_l1_1:
+    with card_container(border=True):
+        if not df_nk.empty:
+            df_nk_filtered = df_nk[df_nk["date"] >= start_dt].copy()
+            nk_latest = df_nk_filtered.iloc[-1]["close"]
+            nk_prev = df_nk_filtered.iloc[-2]["close"] if len(df_nk_filtered) > 1 else nk_latest
+            nk_mom = ((nk_latest - nk_prev) / nk_prev) * 100.0
 
-        chart_nk = {
-            "chart": _lwc_base_options(height=200, right_offset=5),
-            "series": [
-                {"type": "Line", "data": data_nk, "options": {"color": "#ffffff", "lineWidth": 2, "title": "日経平均"}},
-                {"type": "Line", "data": data_sma25, "options": {"color": "#ef5350", "lineWidth": 1, "title": "25SMA"}},
-                {"type": "Line", "data": data_sma75, "options": {"color": "#ffa726", "lineWidth": 1, "title": "75SMA"}},
-                {"type": "Line", "data": data_sma200, "options": {"color": "#ab47bc", "lineWidth": 1, "title": "200SMA"}},
-            ]
-        }
-        try:
-            from streamlit_lightweight_charts import renderLightweightCharts
-            renderLightweightCharts([chart_nk], key="lwc_nk_cockpit")
-        except Exception:
-            pass
-
-    st.markdown("<hr style='margin:0.4rem 0;'>", unsafe_allow_html=True)
-
-    # ■ 中段：裁定買残高推移 (ヒストグラム + 赤2.5兆/青0.5兆線)
-    if not saitei_df.empty:
-        df_sai_filtered = saitei_df[(saitei_df["Date"] >= start_dt) & (saitei_df["Date"] <= end_dt)].copy()
-        df_sai_filtered.columns = [str(c).lower().strip() for c in df_sai_filtered.columns]
-        
-        latest_sai = df_sai_filtered.iloc[-1]
-        sai_val = latest_sai["buy(oku-yen)"]
-        prev_sai = df_sai_filtered.iloc[-2]["buy(oku-yen)"] if len(df_sai_filtered) > 1 else sai_val
-        sai_diff = sai_val - prev_sai
-
-        alert_badge = ""
-        if sai_val >= settings.SAITEI_ALERT_THRESHOLD_HIGH:
-            alert_badge = build_status_badge("🚨 裁定買残2.5兆円超 (過熱・急落警戒)", bg_color="#d50000", text_color="#ffffff")
-        elif sai_val <= settings.SAITEI_ALERT_THRESHOLD_LOW:
-            alert_badge = build_status_badge("🟢 裁定買残0.5兆円割れ (大底圏・反発期)", bg_color="#1b5e20", text_color="#ffffff")
-
-        render_card_header(
-            title="裁定買残高推移（過熱警戒 2.5兆円ライン ＆ 底打ち 0.5兆円ライン）",
-            mom_sub_text=f"前日比: {sai_diff:+,.0f} 億円",
-            badge_html=f"<span style='color:#42a5f5; margin-right:8px;'>最新: <b>{sai_val:,.0f} 億円</b></span> {alert_badge}"
-        )
-        render_lwc_saitei_with_thresholds(
-            df_sai_filtered, 
-            high_threshold=settings.SAITEI_ALERT_THRESHOLD_HIGH,
-            low_threshold=settings.SAITEI_ALERT_THRESHOLD_LOW,
-            height=160, 
-            key="saitei_cockpit"
-        )
-
-    st.markdown("<hr style='margin:0.4rem 0;'>", unsafe_allow_html=True)
-
-    # ■ 下段：投資部門別売買動向 (海外/事業法人/個人の週間棒)
-    if not inv_df.empty:
-        df_inv_filtered = inv_df[pd.to_datetime(inv_df["date"]) >= start_dt].copy()
-        if not df_inv_filtered.empty:
-            latest_inv = df_inv_filtered.iloc[-1]
-            f_net = latest_inv.get("海外投資家_差引(億円)", 0.0)
-            c_net = latest_inv.get("事業法人_差引(億円)", 0.0)
-            m_net = latest_inv.get("個人信用_差引(億円)", 0.0)
-
-            badge_inv = (
-                f"<span style='color:{'#26a69a' if f_net >= 0 else '#ef5350'}; margin-right:12px;'>海外勢: <b>{f_net:+,.0f} 億円</b></span>"
-                f"<span style='color:#ab47bc; margin-right:12px;'>事業法人(自社株買い): <b>{c_net:+,.0f} 億円</b></span>"
-                f"<span style='color:#ffa726;'>個人信用: <b>{m_net:+,.0f} 億円</b></span>"
-            )
             render_card_header(
-                title=f"投資部門別 株式売買状況 (週間純売買額 | 週: {latest_inv.get('week', '-')})",
-                badge_html=badge_inv
+                title="日経平均株価 (SMA 25/75/200)",
+                mom_value=nk_mom,
+                mom_sub_text=f"{nk_latest - nk_prev:+,.0f}円",
+                badge_html=f"<span style='color:#ffa726;'><b>¥{nk_latest:,.0f}</b></span>"
             )
-            render_lwc_investor_type_chart(df_inv_filtered, height=160, key="inv_cockpit")
+
+            times_nk = _to_lwc_time(df_nk_filtered["date"])
+            data_nk = [{"time": t, "value": round(float(v), 2)} for t, v in zip(times_nk, df_nk_filtered["close"])]
+            data_sma25 = [{"time": t, "value": round(float(v), 2)} for t, v in zip(times_nk, df_nk_filtered["sma25"]) if not pd.isna(v)]
+            data_sma75 = [{"time": t, "value": round(float(v), 2)} for t, v in zip(times_nk, df_nk_filtered["sma75"]) if not pd.isna(v)]
+            data_sma200 = [{"time": t, "value": round(float(v), 2)} for t, v in zip(times_nk, df_nk_filtered["sma200"]) if not pd.isna(v)]
+
+            chart_nk = {
+                "chart": _lwc_base_options(height=130, right_offset=5),
+                "series": [
+                    {"type": "Line", "data": data_nk, "options": {"color": "#ffffff", "lineWidth": 2, "title": "日経平均", "priceLineVisible": False}},
+                    {"type": "Line", "data": data_sma25, "options": {"color": "#ef5350", "lineWidth": 1, "title": "25SMA", "priceLineVisible": False, "lastValueVisible": False}},
+                    {"type": "Line", "data": data_sma75, "options": {"color": "#ffa726", "lineWidth": 1, "title": "75SMA", "priceLineVisible": False, "lastValueVisible": False}},
+                    {"type": "Line", "data": data_sma200, "options": {"color": "#ab47bc", "lineWidth": 1, "title": "200SMA", "priceLineVisible": False, "lastValueVisible": False}},
+                ]
+            }
+            try:
+                from streamlit_lightweight_charts import renderLightweightCharts
+                renderLightweightCharts([chart_nk], key="lwc_nk_cockpit")
+            except Exception:
+                pass
         else:
-            st.caption("指定期間内の投資部門別データはありません。")
-    else:
-        st.info("ℹ️ 投資部門別データはまだ取得されていません。「🔄 指数データを最新化」ボタンを押してJPXから取得してください。")
+            st.caption("日経平均データなし")
+
+# ■ 2列目：裁定買残（億円） ÷ 日経平均（円）
+with col_l1_2:
+    with card_container(border=True):
+        if not saitei_df.empty:
+            df_sai_filtered = saitei_df[(saitei_df["Date"] >= start_dt) & (saitei_df["Date"] <= end_dt)].sort_values("Date").copy()
+            df_sai_filtered.columns = [str(c).lower().strip() for c in df_sai_filtered.columns]
+
+            df_sai_filtered["buy_num"] = pd.to_numeric(df_sai_filtered.get("buy(oku-yen)"), errors="coerce")
+            df_sai_filtered["nk_num"] = pd.to_numeric(df_sai_filtered.get("nikkei225"), errors="coerce")
+            df_sai_filtered = df_sai_filtered[df_sai_filtered["buy_num"].notna() & (df_sai_filtered["nk_num"] > 0)].copy()
+            df_sai_filtered["saitei_ratio"] = df_sai_filtered["buy_num"] / df_sai_filtered["nk_num"]
+
+            if not df_sai_filtered.empty:
+                latest_sai = df_sai_filtered.iloc[-1]
+                ratio_val = latest_sai["saitei_ratio"]
+                prev_ratio = df_sai_filtered.iloc[-2]["saitei_ratio"] if len(df_sai_filtered) > 1 else ratio_val
+                ratio_diff = ratio_val - prev_ratio
+
+                alert_badge = ""
+                if ratio_val >= 0.6:
+                    alert_badge = build_status_badge("🚨 0.6超 (警戒)", bg_color="#d50000", text_color="#ffffff")
+
+                render_card_header(
+                    title="裁定買残 ÷ 日経平均",
+                    mom_sub_text=f"{ratio_diff:+.4f}",
+                    badge_html=f"<span style='color:#42a5f5; margin-right:6px;'><b>{ratio_val:.4f}</b></span> {alert_badge}"
+                )
+
+                times_sai = _to_lwc_time(df_sai_filtered["date"])
+                ratio_data = [
+                    {"time": t, "value": round(float(v), 4)}
+                    for t, v in zip(times_sai, df_sai_filtered["saitei_ratio"]) if not pd.isna(v)
+                ]
+
+                render_lwc_area_chart(
+                    series_definitions=[{
+                        "type": "Line",
+                        "data": ratio_data,
+                        "options": {
+                            "color": "#42a5f5",
+                            "lineWidth": 2,
+                            "priceFormat": {"type": "price", "precision": 4, "minMove": 0.0001},
+                            "priceLineVisible": False,
+                            "lastValueVisible": True,
+                            "crosshairMarkerVisible": True,
+                            "title": "買残/日経平均",
+                        }
+                    }],
+                    height=130,
+                    key="saitei_cockpit"
+                )
+            else:
+                st.caption("裁定買残・日経平均データなし")
+        else:
+            st.caption("裁定買残データなし")
+
+# ■ 3列目：投資部門別売買動向 (海外/事業法人/個人の週間)
+with col_l1_3:
+    with card_container(border=True):
+        if not inv_df.empty:
+            df_inv_filtered = inv_df[pd.to_datetime(inv_df["date"]) >= start_dt].copy()
+            if not df_inv_filtered.empty:
+                latest_inv = df_inv_filtered.iloc[-1]
+                f_net = latest_inv.get("海外投資家_差引(億円)", 0.0)
+                c_net = latest_inv.get("事業法人_差引(億円)", 0.0)
+
+                badge_inv = (
+                    f"<span style='color:{'#26a69a' if f_net >= 0 else '#ef5350'}; margin-right:8px;'>海外:<b>{f_net:+,.0f}</b></span>"
+                    f"<span style='color:#ab47bc;'>事業:<b>{c_net:+,.0f}</b></span>"
+                )
+                render_card_header(
+                    title=f"投資部門別動向 ({latest_inv.get('week', '-')})",
+                    badge_html=badge_inv
+                )
+                render_lwc_investor_type_chart(df_inv_filtered, height=130, key="inv_cockpit")
+            else:
+                st.caption("指定期間内の投資部門別データなし")
+        else:
+            st.info("ℹ️ JPXデータ未取得")
 
 # =====================================================================
 # ⚖️ 【第2層：国内・海外 レバレッジ＆過熱感モニター】
 # =====================================================================
 st.markdown("### ⚖️ 【第2層：国内・海外 レバレッジ＆過熱感モニター】")
 
-col_l2_left, col_l2_right = st.columns(2)
+col_l2_1, col_l2_2, col_l2_3 = st.columns(3)
 
-# ■ 左列：信用比率 ＆ 信用評価損益率 (最新値 & 推移)
-with col_l2_left:
+# ■ 1列目：信用比率 ＆ 信用評価損益率 (最新値 & 推移)
+with col_l2_1:
     with card_container(border=True):
         sinyou_df = st.session_state.sinyou_df
         if not sinyou_df.empty:
             df_sin = sinyou_df[(sinyou_df["Date"] >= start_dt) & (sinyou_df["Date"] <= end_dt)].sort_values("Date").copy()
             latest_sin = df_sin.iloc[-1]
-            prev_sin = df_sin.iloc[-2] if len(df_sin) > 1 else latest_sin
 
             loss_rate = latest_sin.get("MarginLossRate", np.nan)
             ratio_sin = latest_sin.get("MarginRatio", np.nan)
             if pd.isna(ratio_sin) and "Buy(M-yen)" in latest_sin and "Sell(M-yen)" in latest_sin:
                 ratio_sin = latest_sin["Buy(M-yen)"] / latest_sin["Sell(M-yen)"] if latest_sin["Sell(M-yen)"] > 0 else 0.0
 
-            loss_badge = f"<span style='color:{'#26a69a' if loss_rate >= -5 else '#ef5350' if loss_rate <= -10 else '#ffa726'}; margin-right:10px;'>評価損益率: <b>{loss_rate:+.2f}%</b></span>" if pd.notna(loss_rate) else ""
-            ratio_badge = f"<span style='color:#42a5f5;'>信用倍率: <b>{ratio_sin:.2f}倍</b></span>" if pd.notna(ratio_sin) else ""
+            loss_badge = f"<span style='color:{'#26a69a' if loss_rate >= -5 else '#ef5350' if loss_rate <= -10 else '#ffa726'}; margin-right:6px;'>損益率:<b>{loss_rate:+.2f}%</b></span>" if pd.notna(loss_rate) else ""
+            ratio_badge = f"<span style='color:#42a5f5;'>倍率:<b>{ratio_sin:.2f}倍</b></span>" if pd.notna(ratio_sin) else ""
 
             render_card_header(
-                title="個人信用評価損益率 ＆ 信用倍率",
+                title="信用評価損益率 ＆ 倍率",
                 badge_html=f"{loss_badge} {ratio_badge}"
             )
 
@@ -489,17 +514,18 @@ with col_l2_left:
                         "color": "#ef5350",
                         "lineWidth": 2,
                         "title": "信用評価損益率 (%)",
+                        "priceLineVisible": False,
                         "lastValueVisible": True,
                     }
                 }],
-                height=160,
+                height=130,
                 key="lwc_margin_loss_chart"
             )
         else:
             st.caption("信用データなし")
 
-# ■ 右列：米 NAAIM Exposure Index
-with col_l2_right:
+# ■ 2列目：米 NAAIM Exposure Index
+with col_l2_2:
     with card_container(border=True):
         naaim_df = st.session_state.naaim_df
         if not naaim_df.empty:
@@ -510,14 +536,14 @@ with col_l2_right:
                 val_n = latest_n["NAAIM"]
                 diff_n = val_n - prev_n["NAAIM"]
 
-                badge_tag = "🟢 強気・過熱(80超)" if val_n >= 80 else "🔴 総悲観・大底(40以下)" if val_n <= 40 else "⚪ 中立"
+                badge_tag = "🟢 過熱(80超)" if val_n >= 80 else "🔴 大底(40以下)" if val_n <= 40 else "⚪ 中立"
                 b_color = "#d50000" if val_n >= 80 else "#1b5e20" if val_n <= 40 else "#37474f"
                 status_html = build_status_badge(badge_tag, bg_color=b_color, text_color="#ffffff")
 
                 render_card_header(
-                    title="米 NAAIM Exposure Index（機関投資家エクスポージャー）",
-                    mom_sub_text=f"前週差: {diff_n:+.2f}",
-                    badge_html=f"<span style='color:#42a5f5; margin-right:8px;'>最新: <b>{val_n:.1f}</b></span> {status_html}"
+                    title="米 NAAIM Exposure Index",
+                    mom_sub_text=f"{diff_n:+.2f}",
+                    badge_html=f"<span style='color:#42a5f5; margin-right:6px;'><b>{val_n:.1f}</b></span> {status_html}"
                 )
 
                 times_n = _to_lwc_time(df_naaim["Date"])
@@ -531,10 +557,11 @@ with col_l2_right:
                             "color": "#42a5f5",
                             "lineWidth": 2,
                             "title": "NAAIM Index",
+                            "priceLineVisible": False,
                             "lastValueVisible": True,
                         }
                     }],
-                    height=160,
+                    height=130,
                     key="lwc_naaim_monitor"
                 )
         else:
