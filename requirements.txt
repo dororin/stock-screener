@@ -14,7 +14,6 @@ gspread==5.12.4
 google-api-python-client==2.198.0
 pandas-datareader==0.11.1
 pyarrow==23.0.1
-tradingview-screener
 fastparquet
 streamlit-lightweight-charts==0.7.20
 websocket-client
