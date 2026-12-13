@@ -31,68 +31,131 @@ from utils.plotting import (
 )
 
 # =====================================================================
-# 📡 NAAIM Exposure Index 収集・同期ロジック
+# 📡 CFTC COTレポート (TFF: Futures Only) 取得ロジック
 # =====================================================================
-def fetch_naaim_data() -> pd.DataFrame:
-    base_url = "https://naaim.org/programs/naaim-exposure-index/"
-    headers = {"User-Agent": "Mozilla/5.0"}
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_cftc_tff_data(contract_code: str = "13874A") -> pd.DataFrame:
+    """
+    CFTC公式API (TFF: Traders in Financial Futures - Futures Only) から
+    指定銘柄の建玉明細を取得し、対総建玉比率（Net_Pct %）を算出します。
+    - 13874A: E-mini S&P 500
+    - 209742: E-mini Nasdaq-100
+    """
+    url = "https://publicreporting.cftc.gov/resource/gpe5-46if.json"
+    params = {
+        "$where": f"cftc_contract_market_code='{contract_code}'",
+        "$order": "report_date_as_yyyy_mm_dd ASC",
+        "$limit": 2000
+    }
     try:
-        res = requests.get(base_url, headers=headers, timeout=15)
+        res = requests.get(url, params=params, timeout=15)
         if res.status_code != 200:
             return pd.DataFrame()
-        soup = BeautifulSoup(res.text, "html.parser")
-        links = soup.find_all("a", href=re.compile(r"\.xlsx$"))
-        excel_url = None
-        for link in links:
-            if "HERE" in link.get_text().upper():
-                excel_url = link.get('href')
-                break
-        if not excel_url and links:
-            excel_url = links[0].get('href')
-        if not excel_url:
+        rows = res.json()
+        if not rows:
             return pd.DataFrame()
-        
-        content = requests.get(excel_url, headers=headers).content
-        df = pd.read_excel(io.BytesIO(content))
-        df.columns = [str(c).strip() for c in df.columns]
-        
-        if 'Date' in df.columns:
-            df['Date'] = pd.to_datetime(df['Date'], errors='coerce')
-            df = df.dropna(subset=['Date'])
-            val_col = next((c for c in df.columns if 'NAAIM Number' in c or 'Mean' in c or 'Average' in c), None)
-            if val_col:
-                df = df[['Date', val_col]].rename(columns={val_col: 'NAAIM'})
-                return df.sort_values('Date').reset_index(drop=True)
-        return pd.DataFrame()
+
+        df = pd.DataFrame(rows)
+        df["Date"] = pd.to_datetime(df["report_date_as_yyyy_mm_dd"], errors="coerce").dt.tz_localize(None)
+        df = df.dropna(subset=["Date"])
+
+        num_cols = [
+            "asset_mgr_positions_long", "asset_mgr_positions_short",
+            "lev_money_positions_long", "lev_money_positions_short",
+            "open_interest_all"
+        ]
+        for c in num_cols:
+            if c in df.columns:
+                df[c] = pd.to_numeric(df[c], errors="coerce")
+            else:
+                df[c] = np.nan
+
+        df["AssetMgr_Net"] = df["asset_mgr_positions_long"] - df["asset_mgr_positions_short"]
+        df["LevFunds_Net"] = df["lev_money_positions_long"] - df["lev_money_positions_short"]
+
+        oi = df["open_interest_all"].replace(0, np.nan)
+        df["AssetMgr_Net_Pct"] = (df["AssetMgr_Net"] / oi) * 100.0
+        df["LevFunds_Net_Pct"] = (df["LevFunds_Net"] / oi) * 100.0
+
+        return (
+            df[["Date", "AssetMgr_Net_Pct", "LevFunds_Net_Pct"]]
+            .dropna(subset=["AssetMgr_Net_Pct", "LevFunds_Net_Pct"])
+            .drop_duplicates(subset=["Date"], keep="last")
+            .sort_values("Date")
+            .reset_index(drop=True)
+        )
     except Exception:
         return pd.DataFrame()
 
-def update_and_load_naaim_data() -> pd.DataFrame:
-    existing_df = pd.DataFrame(columns=['Date', 'NAAIM'])
-    if conn is not None:
-        try:
-            existing_df = conn.read(spreadsheet=settings.MARKET_DATA_URL, worksheet="naaim_data", ttl=0)
-            if existing_df is not None and not existing_df.empty:
-                existing_df['Date'] = pd.to_datetime(existing_df['Date'], errors='coerce')
-                existing_df = existing_df.dropna(subset=['NAAIM']).copy()
-        except Exception:
-            pass
-    
-    web_df = fetch_naaim_data()
-    merged_df = web_df if existing_df.empty else pd.concat([existing_df, web_df]) if not web_df.empty else existing_df
-        
-    if not merged_df.empty:
-        merged_df['Date'] = pd.to_datetime(merged_df['Date']).dt.normalize()
-        merged_df = merged_df.drop_duplicates(subset=['Date'], keep='last').sort_values('Date').reset_index(drop=True)
-        
-    if conn is not None and not merged_df.empty:
-        try:
-            save_df = merged_df.copy()
-            save_df['Date'] = save_df['Date'].dt.strftime('%Y-%m-%d')
-            conn.update(spreadsheet=settings.MARKET_DATA_URL, worksheet="naaim_data", data=save_df)
-        except Exception:
-            pass
-    return merged_df
+
+def render_cftc_cot_card(title: str, contract_code: str, chart_key: str, start_dt: pd.Timestamp, end_dt: pd.Timestamp):
+    """CFTC COT (Net_Pct %) の2ラインチャートカードを描画します。"""
+    with card_container(border=True):
+        cot_df = fetch_cftc_tff_data(contract_code)
+        if not cot_df.empty:
+            df_cot = cot_df[(cot_df["Date"] >= start_dt) & (cot_df["Date"] <= end_dt)].sort_values("Date").copy()
+            if not df_cot.empty:
+                latest_c = df_cot.iloc[-1]
+                prev_c = df_cot.iloc[-2] if len(df_cot) > 1 else latest_c
+
+                am_val = float(latest_c["AssetMgr_Net_Pct"])
+                lf_val = float(latest_c["LevFunds_Net_Pct"])
+                am_diff = am_val - float(prev_c["AssetMgr_Net_Pct"])
+
+                badge_cot = (
+                    f"<span style='color:#42a5f5; margin-right:6px;'>機関:<b>{am_val:+.1f}%</b></span>"
+                    f"<span style='color:#ffa726;'>投機:<b>{lf_val:+.1f}%</b></span>"
+                )
+                render_card_header(
+                    title=title,
+                    mom_sub_text=f"機関 {am_diff:+.1f}%",
+                    badge_html=badge_cot
+                )
+
+                times_cot = _to_lwc_time(df_cot["Date"])
+                am_series = [
+                    {"time": t, "value": round(float(v), 2)}
+                    for t, v in zip(times_cot, df_cot["AssetMgr_Net_Pct"]) if not pd.isna(v)
+                ]
+                lf_series = [
+                    {"time": t, "value": round(float(v), 2)}
+                    for t, v in zip(times_cot, df_cot["LevFunds_Net_Pct"]) if not pd.isna(v)
+                ]
+
+                render_lwc_area_chart(
+                    series_definitions=[
+                        {
+                            "type": "Line",
+                            "data": am_series,
+                            "options": {
+                                "color": "#42a5f5",
+                                "lineWidth": 2,
+                                "title": "AssetMgr %",
+                                "priceFormat": {"type": "price", "precision": 1, "minMove": 0.1},
+                                "priceLineVisible": False,
+                                "lastValueVisible": True,
+                            }
+                        },
+                        {
+                            "type": "Line",
+                            "data": lf_series,
+                            "options": {
+                                "color": "#ffa726",
+                                "lineWidth": 2,
+                                "title": "LevFunds %",
+                                "priceFormat": {"type": "price", "precision": 1, "minMove": 0.1},
+                                "priceLineVisible": False,
+                                "lastValueVisible": True,
+                            }
+                        }
+                    ],
+                    height=130,
+                    key=chart_key
+                )
+            else:
+                st.caption(f"{title}: 指定期間内のデータなし")
+        else:
+            st.caption(f"{title}: COTデータ取得待機中...")
 
 # =====================================================================
 # 📡 信用取引データ（新URL・評価損益率対応）
@@ -282,13 +345,6 @@ if 'sinyou_df' not in st.session_state:
     except Exception:
         st.session_state.sinyou_df = pd.DataFrame()
 
-if 'naaim_df' not in st.session_state:
-    try:
-        st.session_state.naaim_df = conn.read(spreadsheet=settings.MARKET_DATA_URL, worksheet="naaim_data", ttl=3600)
-        st.session_state.naaim_df['Date'] = pd.to_datetime(st.session_state.naaim_df['Date'])
-    except Exception:
-        st.session_state.naaim_df = pd.DataFrame()
-
 if 'investor_type_df' not in st.session_state:
     st.session_state.investor_type_df = load_investor_type_data()
 
@@ -317,9 +373,6 @@ with card_container(border=True):
                 df_m = update_and_load_sinyou_data()
                 if not df_m.empty:
                     st.session_state.sinyou_df = df_m
-                df_n = update_and_load_naaim_data()
-                if not df_n.empty:
-                    st.session_state.naaim_df = df_n
                 df_inv = sync_jpx_investor_type_data()
                 if not df_inv.empty:
                     st.session_state.investor_type_df = df_inv
@@ -524,48 +577,25 @@ with col_l2_1:
         else:
             st.caption("信用データなし")
 
-# ■ 2列目：米 NAAIM Exposure Index
+# ■ 2列目：CFTC COT：S&P 500 (対Open Interest比率 %)
 with col_l2_2:
-    with card_container(border=True):
-        naaim_df = st.session_state.naaim_df
-        if not naaim_df.empty:
-            df_naaim = naaim_df[(naaim_df["Date"] >= start_dt) & (naaim_df["Date"] <= end_dt)].sort_values("Date").copy()
-            if not df_naaim.empty:
-                latest_n = df_naaim.iloc[-1]
-                prev_n = df_naaim.iloc[-2] if len(df_naaim) > 1 else latest_n
-                val_n = latest_n["NAAIM"]
-                diff_n = val_n - prev_n["NAAIM"]
+    render_cftc_cot_card(
+        title="CFTC COT：S&P 500 (対OI比%)",
+        contract_code="13874A",
+        chart_key="lwc_sp500_cot",
+        start_dt=start_dt,
+        end_dt=end_dt
+    )
 
-                badge_tag = "🟢 過熱(80超)" if val_n >= 80 else "🔴 大底(40以下)" if val_n <= 40 else "⚪ 中立"
-                b_color = "#d50000" if val_n >= 80 else "#1b5e20" if val_n <= 40 else "#37474f"
-                status_html = build_status_badge(badge_tag, bg_color=b_color, text_color="#ffffff")
-
-                render_card_header(
-                    title="米 NAAIM Exposure Index",
-                    mom_sub_text=f"{diff_n:+.2f}",
-                    badge_html=f"<span style='color:#42a5f5; margin-right:6px;'><b>{val_n:.1f}</b></span> {status_html}"
-                )
-
-                times_n = _to_lwc_time(df_naaim["Date"])
-                naaim_series = [{"time": t, "value": float(v)} for t, v in zip(times_n, df_naaim["NAAIM"]) if not pd.isna(v)]
-
-                render_lwc_area_chart(
-                    series_definitions=[{
-                        "type": "Line",
-                        "data": naaim_series,
-                        "options": {
-                            "color": "#42a5f5",
-                            "lineWidth": 2,
-                            "title": "NAAIM Index",
-                            "priceLineVisible": False,
-                            "lastValueVisible": True,
-                        }
-                    }],
-                    height=130,
-                    key="lwc_naaim_monitor"
-                )
-        else:
-            st.caption("NAAIMデータなし")
+# ■ 3列目：CFTC COT：Nasdaq 100 (対Open Interest比率 %)
+with col_l2_3:
+    render_cftc_cot_card(
+        title="CFTC COT：Nasdaq 100 (対OI比%)",
+        contract_code="209742",
+        chart_key="lwc_nasdaq100_cot",
+        start_dt=start_dt,
+        end_dt=end_dt
+    )
 
 # =====================================================================
 # 🌐 【第3層：グローバル・マクロ監視グリッド (自動TTL10分)】
