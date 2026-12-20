@@ -21,11 +21,8 @@ from core.investor_type_collector import sync_jpx_investor_type_data
 from utils.ui_components import card_container, render_card_header, build_status_badge
 from utils.plotting import (
     _to_lwc_time,
-    _lwc_base_options,
-    render_lwc_dual_line_chart,
+    render_lwc_synced_chart,
     render_lwc_area_chart,
-    render_lwc_histogram_chart,
-    render_lwc_saitei_with_thresholds,
     render_lwc_investor_type_chart,
     render_lwc_macro_mini
 )
@@ -88,7 +85,15 @@ def fetch_cftc_tff_data(contract_code: str = "13874A") -> pd.DataFrame:
         return pd.DataFrame()
 
 
-def render_cftc_cot_card(title: str, contract_code: str, chart_key: str, start_dt: pd.Timestamp, end_dt: pd.Timestamp):
+def render_cftc_cot_card(
+    title: str,
+    contract_code: str,
+    chart_key: str,
+    start_dt: pd.Timestamp,
+    end_dt: pd.Timestamp,
+    common_dates: list = None,
+    sync_group: str = "market_cockpit"
+):
     """CFTC COT (Net_Pct %) の2ラインチャートカードを描画します。"""
     with card_container(border=True):
         cot_df = fetch_cftc_tff_data(contract_code)
@@ -103,8 +108,12 @@ def render_cftc_cot_card(title: str, contract_code: str, chart_key: str, start_d
                 am_diff = am_val - float(prev_c["AssetMgr_Net_Pct"])
 
                 badge_cot = (
-                    f"<span style='color:#42a5f5; margin-right:6px;'>機関:<b>{am_val:+.1f}%</b></span>"
-                    f"<span style='color:#ffa726;'>投機:<b>{lf_val:+.1f}%</b></span>"
+                    f"<span style='color:#42a5f5; margin-right:6px;'>"
+                    f"<span style='display:inline-block;width:8px;height:8px;background:#42a5f5;margin-right:3px;border-radius:1px;'></span>"
+                    f"機関:<b>{am_val:+.1f}%</b></span>"
+                    f"<span style='color:#ffa726;'>"
+                    f"<span style='display:inline-block;width:8px;height:8px;background:#ffa726;margin-right:3px;border-radius:1px;'></span>"
+                    f"投機:<b>{lf_val:+.1f}%</b></span>"
                 )
                 render_card_header(
                     title=title,
@@ -130,7 +139,6 @@ def render_cftc_cot_card(title: str, contract_code: str, chart_key: str, start_d
                             "options": {
                                 "color": "#42a5f5",
                                 "lineWidth": 2,
-                                "title": "AssetMgr %",
                                 "priceFormat": {"type": "price", "precision": 1, "minMove": 0.1},
                                 "priceLineVisible": False,
                                 "lastValueVisible": True,
@@ -142,15 +150,16 @@ def render_cftc_cot_card(title: str, contract_code: str, chart_key: str, start_d
                             "options": {
                                 "color": "#ffa726",
                                 "lineWidth": 2,
-                                "title": "LevFunds %",
                                 "priceFormat": {"type": "price", "precision": 1, "minMove": 0.1},
                                 "priceLineVisible": False,
-                                "lastValueVisible": True,
+                                "lastValueVisible": False,
                             }
                         }
                     ],
                     height=130,
-                    key=chart_key
+                    key=chart_key,
+                    common_dates=common_dates,
+                    sync_group=sync_group
                 )
             else:
                 st.caption(f"{title}: 指定期間内のデータなし")
@@ -328,6 +337,17 @@ def fetch_irbank_margin(code: str) -> pd.DataFrame:
     except Exception:
         return pd.DataFrame()
 
+def _build_legend_html(items: list) -> str:
+    """チャート外HTML凡例を生成します。items: [(label, color), ...]"""
+    spans = []
+    for label, color in items:
+        spans.append(
+            f"<span style='display:inline-flex;align-items:center;margin-right:10px;font-size:0.72rem;color:#b0bec5;'>"
+            f"<span style='display:inline-block;width:8px;height:8px;background:{color};margin-right:3px;border-radius:1px;'></span>"
+            f"{label}</span>"
+        )
+    return f"<div style='line-height:1.2;margin-bottom:2px;min-height:15px;'>{''.join(spans)}</div>"
+
 # =====================================================================
 # 📈 セッション状態の初期化
 # =====================================================================
@@ -349,7 +369,7 @@ if 'investor_type_df' not in st.session_state:
     st.session_state.investor_type_df = load_investor_type_data()
 
 st.title("📈 マーケット情報（Market Info Cockpit）")
-st.caption("マクロ流動性・信用リスク・市場需給の歪みをリアルタイムに監視する総合コックピットです。")
+st.caption("マクロ流動性・信用リスク・市場需給の歪みをリアルタイムに監視する総合コックピットです。（チャートクリックで日付ピン留め・再クリックで解除）")
 
 # =====================================================================
 # 🎛️ 【最上部】コントロールパネル
@@ -380,8 +400,8 @@ with card_container(border=True):
                 st.toast("✅ 指数・需給データの同期が完了しました。")
                 st.rerun()
 
-# 期間フィルタの計算
-end_dt = pd.Timestamp.now()
+# 期間フィルタの厳密な統一
+end_dt = pd.Timestamp.now().normalize()
 if period_label == "1ヶ月":
     start_dt = end_dt - pd.DateOffset(months=1)
 elif period_label == "3ヶ月":
@@ -394,6 +414,12 @@ elif period_label == "3年":
     start_dt = end_dt - pd.DateOffset(years=3)
 else:
     start_dt = end_dt - pd.DateOffset(years=10)
+
+start_dt = pd.Timestamp(start_dt).normalize()
+
+# 全チャート共通の基準カレンダー（平日ベース）
+common_dates = pd.date_range(start=start_dt, end=end_dt, freq="B").strftime("%Y-%m-%d").tolist()
+SYNC_GROUP = "market_cockpit"
 
 # オンデマンドマクロデータの取得（10分キャッシュ）
 macro_data = fetch_macro_market_data_ondemand(period_label)
@@ -413,38 +439,48 @@ col_l1_1, col_l1_2, col_l1_3 = st.columns(3)
 with col_l1_1:
     with card_container(border=True):
         if not df_nk.empty:
-            df_nk_filtered = df_nk[df_nk["date"] >= start_dt].copy()
-            nk_latest = df_nk_filtered.iloc[-1]["close"]
-            nk_prev = df_nk_filtered.iloc[-2]["close"] if len(df_nk_filtered) > 1 else nk_latest
-            nk_mom = ((nk_latest - nk_prev) / nk_prev) * 100.0
+            df_nk_filtered = df_nk[(df_nk["date"] >= start_dt) & (df_nk["date"] <= end_dt)].sort_values("date").copy()
+            if not df_nk_filtered.empty:
+                nk_latest = df_nk_filtered.iloc[-1]["close"]
+                nk_prev = df_nk_filtered.iloc[-2]["close"] if len(df_nk_filtered) > 1 else nk_latest
+                nk_mom = ((nk_latest - nk_prev) / nk_prev) * 100.0
 
-            render_card_header(
-                title="日経平均株価 (SMA 25/75/200)",
-                mom_value=nk_mom,
-                mom_sub_text=f"{nk_latest - nk_prev:+,.0f}円",
-                badge_html=f"<span style='color:#ffa726;'><b>¥{nk_latest:,.0f}</b></span>"
-            )
+                render_card_header(
+                    title="日経平均株価 (SMA 25/75/200)",
+                    mom_value=nk_mom,
+                    mom_sub_text=f"{nk_latest - nk_prev:+,.0f}円",
+                    badge_html=f"<span style='color:#ffa726;'><b>¥{nk_latest:,.0f}</b></span>"
+                )
+                st.markdown(
+                    _build_legend_html([
+                        ("日経平均", "#ffffff"),
+                        ("25SMA", "#ef5350"),
+                        ("75SMA", "#ffa726"),
+                        ("200SMA", "#ab47bc"),
+                    ]),
+                    unsafe_allow_html=True
+                )
 
-            times_nk = _to_lwc_time(df_nk_filtered["date"])
-            data_nk = [{"time": t, "value": round(float(v), 2)} for t, v in zip(times_nk, df_nk_filtered["close"])]
-            data_sma25 = [{"time": t, "value": round(float(v), 2)} for t, v in zip(times_nk, df_nk_filtered["sma25"]) if not pd.isna(v)]
-            data_sma75 = [{"time": t, "value": round(float(v), 2)} for t, v in zip(times_nk, df_nk_filtered["sma75"]) if not pd.isna(v)]
-            data_sma200 = [{"time": t, "value": round(float(v), 2)} for t, v in zip(times_nk, df_nk_filtered["sma200"]) if not pd.isna(v)]
+                times_nk = _to_lwc_time(df_nk_filtered["date"])
+                data_nk = [{"time": t, "value": round(float(v), 2)} for t, v in zip(times_nk, df_nk_filtered["close"]) if not pd.isna(v)]
+                data_sma25 = [{"time": t, "value": round(float(v), 2)} for t, v in zip(times_nk, df_nk_filtered["sma25"]) if not pd.isna(v)]
+                data_sma75 = [{"time": t, "value": round(float(v), 2)} for t, v in zip(times_nk, df_nk_filtered["sma75"]) if not pd.isna(v)]
+                data_sma200 = [{"time": t, "value": round(float(v), 2)} for t, v in zip(times_nk, df_nk_filtered["sma200"]) if not pd.isna(v)]
 
-            chart_nk = {
-                "chart": _lwc_base_options(height=130, right_offset=5),
-                "series": [
-                    {"type": "Line", "data": data_nk, "options": {"color": "#ffffff", "lineWidth": 2, "title": "日経平均", "priceLineVisible": False}},
-                    {"type": "Line", "data": data_sma25, "options": {"color": "#ef5350", "lineWidth": 1, "title": "25SMA", "priceLineVisible": False, "lastValueVisible": False}},
-                    {"type": "Line", "data": data_sma75, "options": {"color": "#ffa726", "lineWidth": 1, "title": "75SMA", "priceLineVisible": False, "lastValueVisible": False}},
-                    {"type": "Line", "data": data_sma200, "options": {"color": "#ab47bc", "lineWidth": 1, "title": "200SMA", "priceLineVisible": False, "lastValueVisible": False}},
-                ]
-            }
-            try:
-                from streamlit_lightweight_charts import renderLightweightCharts
-                renderLightweightCharts([chart_nk], key="lwc_nk_cockpit")
-            except Exception:
-                pass
+                render_lwc_synced_chart(
+                    series_definitions=[
+                        {"type": "Line", "data": data_nk, "options": {"color": "#ffffff", "lineWidth": 2, "priceLineVisible": False, "lastValueVisible": True}},
+                        {"type": "Line", "data": data_sma25, "options": {"color": "#ef5350", "lineWidth": 1, "priceLineVisible": False, "lastValueVisible": False}},
+                        {"type": "Line", "data": data_sma75, "options": {"color": "#ffa726", "lineWidth": 1, "priceLineVisible": False, "lastValueVisible": False}},
+                        {"type": "Line", "data": data_sma200, "options": {"color": "#ab47bc", "lineWidth": 1, "priceLineVisible": False, "lastValueVisible": False}},
+                    ],
+                    common_dates=common_dates,
+                    height=130,
+                    sync_group=SYNC_GROUP,
+                    key="lwc_nk_cockpit"
+                )
+            else:
+                st.caption("指定期間内の日経平均データなし")
         else:
             st.caption("日経平均データなし")
 
@@ -475,6 +511,10 @@ with col_l1_2:
                     mom_sub_text=f"{ratio_diff:+.4f}",
                     badge_html=f"<span style='color:#42a5f5; margin-right:6px;'><b>{ratio_val:.4f}</b></span> {alert_badge}"
                 )
+                st.markdown(
+                    _build_legend_html([("買残 ÷ 日経平均", "#42a5f5")]),
+                    unsafe_allow_html=True
+                )
 
                 times_sai = _to_lwc_time(df_sai_filtered["date"])
                 ratio_data = [
@@ -493,11 +533,12 @@ with col_l1_2:
                             "priceLineVisible": False,
                             "lastValueVisible": True,
                             "crosshairMarkerVisible": True,
-                            "title": "買残/日経平均",
                         }
                     }],
                     height=130,
-                    key="saitei_cockpit"
+                    key="saitei_cockpit",
+                    common_dates=common_dates,
+                    sync_group=SYNC_GROUP
                 )
             else:
                 st.caption("裁定買残・日経平均データなし")
@@ -508,7 +549,8 @@ with col_l1_2:
 with col_l1_3:
     with card_container(border=True):
         if not inv_df.empty:
-            df_inv_filtered = inv_df[pd.to_datetime(inv_df["date"]) >= start_dt].copy()
+            inv_dates = pd.to_datetime(inv_df["date"])
+            df_inv_filtered = inv_df[(inv_dates >= start_dt) & (inv_dates <= end_dt)].copy()
             if not df_inv_filtered.empty:
                 latest_inv = df_inv_filtered.iloc[-1]
                 f_net = latest_inv.get("海外投資家_差引(億円)", 0.0)
@@ -522,7 +564,22 @@ with col_l1_3:
                     title=f"投資部門別動向 ({latest_inv.get('week', '-')})",
                     badge_html=badge_inv
                 )
-                render_lwc_investor_type_chart(df_inv_filtered, height=130, key="inv_cockpit")
+                st.markdown(
+                    _build_legend_html([
+                        ("海外投資家(買越/売越)", "#26a69a"),
+                        ("事業法人", "#ab47bc"),
+                        ("個人信用", "#ffa726"),
+                    ]),
+                    unsafe_allow_html=True
+                )
+                render_lwc_investor_type_chart(
+                    df_inv_filtered,
+                    height=130,
+                    key="inv_cockpit",
+                    common_dates=common_dates,
+                    sync_group=SYNC_GROUP,
+                    show_series_title=False
+                )
             else:
                 st.caption("指定期間内の投資部門別データなし")
         else:
@@ -541,39 +598,43 @@ with col_l2_1:
         sinyou_df = st.session_state.sinyou_df
         if not sinyou_df.empty:
             df_sin = sinyou_df[(sinyou_df["Date"] >= start_dt) & (sinyou_df["Date"] <= end_dt)].sort_values("Date").copy()
-            latest_sin = df_sin.iloc[-1]
+            if not df_sin.empty:
+                latest_sin = df_sin.iloc[-1]
 
-            loss_rate = latest_sin.get("MarginLossRate", np.nan)
-            ratio_sin = latest_sin.get("MarginRatio", np.nan)
-            if pd.isna(ratio_sin) and "Buy(M-yen)" in latest_sin and "Sell(M-yen)" in latest_sin:
-                ratio_sin = latest_sin["Buy(M-yen)"] / latest_sin["Sell(M-yen)"] if latest_sin["Sell(M-yen)"] > 0 else 0.0
+                loss_rate = latest_sin.get("MarginLossRate", np.nan)
+                ratio_sin = latest_sin.get("MarginRatio", np.nan)
+                if pd.isna(ratio_sin) and "Buy(M-yen)" in latest_sin and "Sell(M-yen)" in latest_sin:
+                    ratio_sin = latest_sin["Buy(M-yen)"] / latest_sin["Sell(M-yen)"] if latest_sin["Sell(M-yen)"] > 0 else 0.0
 
-            loss_badge = f"<span style='color:{'#26a69a' if loss_rate >= -5 else '#ef5350' if loss_rate <= -10 else '#ffa726'}; margin-right:6px;'>損益率:<b>{loss_rate:+.2f}%</b></span>" if pd.notna(loss_rate) else ""
-            ratio_badge = f"<span style='color:#42a5f5;'>倍率:<b>{ratio_sin:.2f}倍</b></span>" if pd.notna(ratio_sin) else ""
+                loss_badge = f"<span style='color:{'#26a69a' if loss_rate >= -5 else '#ef5350' if loss_rate <= -10 else '#ffa726'}; margin-right:6px;'>損益率:<b>{loss_rate:+.2f}%</b></span>" if pd.notna(loss_rate) else ""
+                ratio_badge = f"<span style='color:#42a5f5;'>倍率:<b>{ratio_sin:.2f}倍</b></span>" if pd.notna(ratio_sin) else ""
 
-            render_card_header(
-                title="信用評価損益率 ＆ 倍率",
-                badge_html=f"{loss_badge} {ratio_badge}"
-            )
+                render_card_header(
+                    title="信用評価損益率 ＆ 倍率",
+                    badge_html=f"{loss_badge} {ratio_badge}"
+                )
 
-            times_sin = _to_lwc_time(df_sin["Date"])
-            loss_data = [{"time": t, "value": float(v)} for t, v in zip(times_sin, df_sin["MarginLossRate"]) if not pd.isna(v)]
+                times_sin = _to_lwc_time(df_sin["Date"])
+                loss_data = [{"time": t, "value": float(v)} for t, v in zip(times_sin, df_sin["MarginLossRate"]) if not pd.isna(v)]
 
-            render_lwc_area_chart(
-                series_definitions=[{
-                    "type": "Line",
-                    "data": loss_data,
-                    "options": {
-                        "color": "#ef5350",
-                        "lineWidth": 2,
-                        "title": "信用評価損益率 (%)",
-                        "priceLineVisible": False,
-                        "lastValueVisible": True,
-                    }
-                }],
-                height=130,
-                key="lwc_margin_loss_chart"
-            )
+                render_lwc_area_chart(
+                    series_definitions=[{
+                        "type": "Line",
+                        "data": loss_data,
+                        "options": {
+                            "color": "#ef5350",
+                            "lineWidth": 2,
+                            "priceLineVisible": False,
+                            "lastValueVisible": True,
+                        }
+                    }],
+                    height=130,
+                    key="lwc_margin_loss_chart",
+                    common_dates=common_dates,
+                    sync_group=SYNC_GROUP
+                )
+            else:
+                st.caption("指定期間内の信用データなし")
         else:
             st.caption("信用データなし")
 
@@ -584,7 +645,9 @@ with col_l2_2:
         contract_code="13874A",
         chart_key="lwc_sp500_cot",
         start_dt=start_dt,
-        end_dt=end_dt
+        end_dt=end_dt,
+        common_dates=common_dates,
+        sync_group=SYNC_GROUP
     )
 
 # ■ 3列目：CFTC COT：Nasdaq 100 (対Open Interest比率 %)
@@ -594,7 +657,9 @@ with col_l2_3:
         contract_code="209742",
         chart_key="lwc_nasdaq100_cot",
         start_dt=start_dt,
-        end_dt=end_dt
+        end_dt=end_dt,
+        common_dates=common_dates,
+        sync_group=SYNC_GROUP
     )
 
 # =====================================================================
@@ -613,22 +678,34 @@ if macro_data:
                 with card_container(border=True):
                     df_m = macro_data.get(label, pd.DataFrame())
                     if not df_m.empty:
-                        m_latest = df_m.iloc[-1]["close"]
-                        m_prev = df_m.iloc[-2]["close"] if len(df_m) > 1 else m_latest
-                        m_diff = m_latest - m_prev
-                        m_pct = (m_diff / m_prev * 100.0) if m_prev != 0 else 0.0
+                        df_m_filtered = df_m[(df_m["date"] >= start_dt) & (df_m["date"] <= end_dt)].sort_values("date").copy()
+                        if not df_m_filtered.empty:
+                            m_latest = df_m_filtered.iloc[-1]["close"]
+                            m_prev = df_m_filtered.iloc[-2]["close"] if len(df_m_filtered) > 1 else m_latest
+                            m_diff = m_latest - m_prev
+                            m_pct = (m_diff / m_prev * 100.0) if m_prev != 0 else 0.0
 
-                        is_area = (label == "信用スプレッド")
-                        m_color = "#ab47bc" if is_area else "#ffa726" if meta["category"] == "コモディティ" else "#42a5f5"
+                            is_area = (label == "信用スプレッド")
+                            m_color = "#ab47bc" if is_area else "#ffa726" if meta["category"] == "コモディティ" else "#42a5f5"
 
-                        badge_category = build_status_badge(meta["category"], bg_color="#263238", text_color="#90a4ae")
-                        render_card_header(
-                            title=f"{label} ({meta['name']})",
-                            mom_value=m_pct,
-                            mom_sub_text=f"{m_diff:+,.2f}",
-                            badge_html=f"<span style='color:{m_color}; margin-right:6px;'><b>{m_latest:,.2f}</b></span> {badge_category}"
-                        )
-                        render_lwc_macro_mini(df_m, is_area=is_area, color=m_color, height=130, key=f"macro_chart_{label}")
+                            badge_category = build_status_badge(meta["category"], bg_color="#263238", text_color="#90a4ae")
+                            render_card_header(
+                                title=f"{label} ({meta['name']})",
+                                mom_value=m_pct,
+                                mom_sub_text=f"{m_diff:+,.2f}",
+                                badge_html=f"<span style='color:{m_color}; margin-right:6px;'><b>{m_latest:,.2f}</b></span> {badge_category}"
+                            )
+                            render_lwc_macro_mini(
+                                df_m_filtered,
+                                is_area=is_area,
+                                color=m_color,
+                                height=130,
+                                key=f"macro_chart_{label}",
+                                common_dates=common_dates,
+                                sync_group=SYNC_GROUP
+                            )
+                        else:
+                            st.caption(f"{label}: 指定期間内のデータなし")
                     else:
                         st.caption(f"{label}: データ取得待機中...")
 else:
@@ -678,8 +755,12 @@ with st.expander("🔍 個別銘柄 信用残高推移（IRBank検索・バッ�
 
                     with card_container(border=True):
                         badge_html = (
-                            f"<span style='color:#ef5350; margin-right:12px;'>信用買残: <b>{buy_now:,} 株</b> ({buy_diff:+,.0f})</span>"
-                            f"<span style='color:#42a5f5; margin-right:12px;'>信用売残: <b>{sell_now:,} 株</b> ({sell_diff:+,.0f})</span>"
+                            f"<span style='color:#ef5350; margin-right:12px;'>"
+                            f"<span style='display:inline-block;width:8px;height:8px;background:#ef5350;margin-right:3px;border-radius:1px;'></span>"
+                            f"信用買残: <b>{buy_now:,} 株</b> ({buy_diff:+,.0f})</span>"
+                            f"<span style='color:#42a5f5; margin-right:12px;'>"
+                            f"<span style='display:inline-block;width:8px;height:8px;background:#42a5f5;margin-right:3px;border-radius:1px;'></span>"
+                            f"信用売残: <b>{sell_now:,} 株</b> ({sell_diff:+,.0f})</span>"
                             f"<span style='color:#b0bec5;'>倍率: <b>{margin_ratio:.2f} 倍</b></span>"
                         )
                         render_card_header(
@@ -700,7 +781,7 @@ with st.expander("🔍 個別銘柄 信用残高推移（IRBank検索・バッ�
                                         "bottomColor": "rgba(239, 83, 80, 0.03)",
                                         "lineColor": "#ef5350",
                                         "lineWidth": 2,
-                                        "title": "信用買残 (株)",
+                                        "priceLineVisible": False,
                                         "lastValueVisible": True,
                                     }
                                 },
@@ -712,11 +793,12 @@ with st.expander("🔍 個別銘柄 信用残高推移（IRBank検索・バッ�
                                         "bottomColor": "rgba(66, 165, 245, 0.03)",
                                         "lineColor": "#42a5f5",
                                         "lineWidth": 2,
-                                        "title": "信用売残 (株)",
+                                        "priceLineVisible": False,
                                         "lastValueVisible": True,
                                     }
                                 }
                             ],
                             height=200,
-                            key=f"lwc_margin_ind_{clean_code}"
+                            key=f"lwc_margin_ind_{clean_code}",
+                            sync_group=None
                         )

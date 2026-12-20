@@ -1,10 +1,13 @@
 # utils/plotting.py
 
 import io
+import json
+import uuid
 import base64
 import pandas as pd
 import numpy as np
 import streamlit as st
+import streamlit.components.v1 as components
 from streamlit_lightweight_charts import renderLightweightCharts
 
 # =====================================================================
@@ -286,7 +289,7 @@ def build_lwc_candle_chart(
         })
 
     if sma25 is not None and not sma25.dropna().empty:
-        s25_times = _safe_get_times(sma25)  # 👈 ここを st_times から s25_times に修正
+        s25_times = _safe_get_times(sma25)
         series.append({
             "type": "Line",
             "data": [{"time": t, "value": round(float(v), 2)} for t, v in zip(s25_times, sma25.values) if not pd.isna(v)],
@@ -440,6 +443,368 @@ def render_lwc_candle_mini(
         st.caption(f"描画エラー: {e}")
 
 # =====================================================================
+# 🔗 【新設】連動対応カスタムLWCレンダラー（BroadcastChannel同期 + ピン留め）
+# =====================================================================
+
+def render_lwc_synced_chart(
+    series_definitions: list,
+    common_dates: list = None,
+    height: int = 130,
+    right_offset: int = 2,
+    price_scale_min_width: int = 65,
+    sync_group: str = None,
+    key: str = "lwc_synced"
+):
+    """
+    TradingView Lightweight Charts (v4.2.1 Standalone JS) を直接描画し、
+    同一 sync_group 内の全チャート間で以下をリアルタイム同期します：
+      - 共通基準カレンダー（透明ダミーシリーズ）によるX軸日付位置の統一
+      - マウスホバー時の縦破線連動（横線は非表示）
+      - クリックによる黄色ピン留め縦線の表示・解除（全チャート連動）
+      - ホイールズーム・ドラッグパンによる表示範囲（LogicalRange）連動
+    """
+    if not series_definitions:
+        st.caption("データなし")
+        return
+
+    processed_series = []
+    has_dummy = False
+
+    # 1. 共通基準カレンダー（透明ダミーシリーズ）を注入
+    if common_dates:
+        clean_dates = sorted({str(d)[:10] for d in common_dates if d})
+        if clean_dates:
+            processed_series.append({
+                "type": "Line",
+                "data": [{"time": d, "value": 0} for d in clean_dates],
+                "options": {
+                    "color": "rgba(0, 0, 0, 0)",
+                    "lineWidth": 1,
+                    "priceScaleId": "__dummy_scale__",
+                    "priceLineVisible": False,
+                    "lastValueVisible": False,
+                    "crosshairMarkerVisible": False,
+                },
+                "_is_dummy": True,
+            })
+            has_dummy = True
+
+    # 2. 実データシリーズを追加（重複・未ソートを安全に正規化）
+    for s in series_definitions:
+        raw_data = s.get("data", [])
+        if not raw_data:
+            continue
+        dedup_map = {}
+        for item in raw_data:
+            t_val = item.get("time")
+            v_val = item.get("value")
+            if t_val is not None and v_val is not None and not pd.isna(v_val):
+                dedup_map[str(t_val)[:10]] = item
+        if not dedup_map:
+            continue
+        sorted_data = [dedup_map[k] for k in sorted(dedup_map.keys())]
+
+        opts = dict(s.get("options", {}))
+        # チャート内ラベル重なり防止のためタイトルを除去
+        opts.pop("title", None)
+
+        processed_series.append({
+            "type": s.get("type", "Line"),
+            "data": sorted_data,
+            "options": opts,
+            "_is_dummy": False,
+        })
+
+    if not any(not s.get("_is_dummy") for s in processed_series):
+        st.caption("データなし")
+        return
+
+    chart_id = f"lwc_{key}_{uuid.uuid4().hex[:8]}"
+    series_json = json.dumps(processed_series, ensure_ascii=False)
+    sync_group_json = json.dumps(sync_group)
+    chart_id_json = json.dumps(chart_id)
+
+    html_code = f"""
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body {{
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background: transparent;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }}
+  #chart-wrap {{
+    position: relative;
+    width: 100%;
+    height: {height}px;
+  }}
+  #chart-container {{
+    width: 100%;
+    height: 100%;
+  }}
+  #pin-line {{
+    display: none;
+    position: absolute;
+    top: 0;
+    bottom: 22px;
+    left: 0;
+    width: 0;
+    border-left: 1.5px dashed #ffd600;
+    pointer-events: none;
+    z-index: 20;
+  }}
+  #pin-label {{
+    position: absolute;
+    top: 2px;
+    left: 3px;
+    background: rgba(20, 22, 28, 0.88);
+    color: #ffd600;
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 4px;
+    border-radius: 3px;
+    white-space: nowrap;
+    border: 1px solid rgba(255, 214, 0, 0.45);
+  }}
+</style>
+<script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+</head>
+<body>
+<div id="chart-wrap">
+  <div id="chart-container"></div>
+  <div id="pin-line"><div id="pin-label"></div></div>
+</div>
+<script>
+(function() {{
+  const container = document.getElementById("chart-container");
+  const pinLine = document.getElementById("pin-line");
+  const pinLabel = document.getElementById("pin-label");
+  const seriesDefs = {series_json};
+  const syncGroup = {sync_group_json};
+  const chartId = {chart_id_json};
+  const hasDummy = {"true" if has_dummy else "false"};
+  const priceScaleMinWidth = {int(price_scale_min_width)};
+
+  if (!window.LightweightCharts) {{
+    container.innerHTML = "<div style='color:#9e9e9e;font-size:11px;padding:8px;'>Chart library load failed</div>";
+    return;
+  }}
+
+  const chart = window.LightweightCharts.createChart(container, {{
+    width: container.clientWidth || 300,
+    height: {int(height)},
+    layout: {{
+      background: {{ type: "solid", color: "transparent" }},
+      textColor: "#9e9e9e",
+      fontSize: 10,
+    }},
+    grid: {{
+      vertLines: {{ color: "rgba(128,128,128,0.12)" }},
+      horzLines: {{ color: "rgba(128,128,128,0.12)" }},
+    }},
+    crosshair: {{
+      mode: 1,
+      vertLine: {{
+        visible: true,
+        style: 2,
+        width: 1,
+        color: "rgba(255, 255, 255, 0.45)",
+        labelVisible: true,
+      }},
+      horzLine: {{
+        visible: false,
+        labelVisible: false,
+      }},
+    }},
+    rightPriceScale: {{
+      borderColor: "rgba(128,128,128,0.3)",
+      scaleMargins: {{ top: 0.08, bottom: 0.15 }},
+      visible: true,
+      minimumWidth: priceScaleMinWidth,
+    }},
+    timeScale: {{
+      borderColor: "rgba(128,128,128,0.3)",
+      rightOffset: {int(right_offset)},
+      timeVisible: true,
+      secondsVisible: false,
+    }},
+    handleScroll: true,
+    handleScale: true,
+  }});
+
+  if (hasDummy) {{
+    chart.priceScale("__dummy_scale__").applyOptions({{ visible: false }});
+  }}
+
+  let syncTargetSeries = null;
+  let firstRealSeries = null;
+
+  for (const s of seriesDefs) {{
+    let seriesObj = null;
+    if (s.type === "Area") {{
+      seriesObj = chart.addAreaSeries(s.options || {{}});
+    }} else if (s.type === "Histogram") {{
+      seriesObj = chart.addHistogramSeries(s.options || {{}});
+    }} else if (s.type === "Candlestick") {{
+      seriesObj = chart.addCandlestickSeries(s.options || {{}});
+    }} else {{
+      seriesObj = chart.addLineSeries(s.options || {{}});
+    }}
+    seriesObj.setData(s.data || []);
+    if (s._is_dummy) {{
+      syncTargetSeries = seriesObj;
+    }} else if (!firstRealSeries) {{
+      firstRealSeries = seriesObj;
+    }}
+  }}
+
+  if (!syncTargetSeries) {{
+    syncTargetSeries = firstRealSeries;
+  }}
+
+  chart.timeScale().fitContent();
+
+  function formatTime(t) {{
+    if (!t) return "";
+    if (typeof t === "string") return t;
+    if (typeof t === "object" && t.year) {{
+      const m = String(t.month).padStart(2, "0");
+      const d = String(t.day).padStart(2, "0");
+      return `${{t.year}}-${{m}}-${{d}}`;
+    }}
+    return String(t);
+  }}
+
+  let pinnedTime = null;
+
+  function updatePinLine() {{
+    if (!pinnedTime) {{
+      pinLine.style.display = "none";
+      return;
+    }}
+    const x = chart.timeScale().timeToCoordinate(pinnedTime);
+    const plotWidth = (container.clientWidth || 300) - priceScaleMinWidth;
+    if (x === null || x < 0 || x > plotWidth) {{
+      pinLine.style.display = "none";
+      return;
+    }}
+    pinLine.style.display = "block";
+    pinLine.style.left = x + "px";
+    pinLabel.textContent = "📌 " + formatTime(pinnedTime);
+    if (x > plotWidth - 90) {{
+      pinLabel.style.left = "auto";
+      pinLabel.style.right = "3px";
+    }} else {{
+      pinLabel.style.left = "3px";
+      pinLabel.style.right = "auto";
+    }}
+  }}
+
+  if (syncGroup && typeof BroadcastChannel !== "undefined") {{
+    const channel = new BroadcastChannel("lwc_sync_" + syncGroup);
+    let isExternalCrosshair = false;
+    let isExternalRange = false;
+    let crosshairRafId = null;
+    let pendingCrosshairTime = null;
+    let rangeRafId = null;
+    let pendingRange = null;
+
+    chart.subscribeCrosshairMove((param) => {{
+      if (isExternalCrosshair) return;
+      const t = (param && param.point && param.time) ? param.time : null;
+      pendingCrosshairTime = t;
+      if (!crosshairRafId) {{
+        crosshairRafId = requestAnimationFrame(() => {{
+          crosshairRafId = null;
+          channel.postMessage({{ type: "crosshair", sender: chartId, time: pendingCrosshairTime }});
+        }});
+      }}
+    }});
+
+    container.addEventListener("mouseleave", () => {{
+      if (isExternalCrosshair) return;
+      channel.postMessage({{ type: "crosshair", sender: chartId, time: null }});
+    }});
+
+    chart.subscribeClick((param) => {{
+      if (!param || !param.time) return;
+      const clickedTime = param.time;
+      const isSame = pinnedTime && formatTime(pinnedTime) === formatTime(clickedTime);
+      pinnedTime = isSame ? null : clickedTime;
+      updatePinLine();
+      channel.postMessage({{ type: "pin", sender: chartId, time: pinnedTime }});
+    }});
+
+    chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {{
+      updatePinLine();
+      if (isExternalRange || !range) return;
+      pendingRange = range;
+      if (!rangeRafId) {{
+        rangeRafId = requestAnimationFrame(() => {{
+          rangeRafId = null;
+          channel.postMessage({{ type: "range", sender: chartId, range: pendingRange }});
+        }});
+      }}
+    }});
+
+    channel.onmessage = (event) => {{
+      const msg = event.data;
+      if (!msg || msg.sender === chartId) return;
+
+      if (msg.type === "crosshair") {{
+        isExternalCrosshair = true;
+        try {{
+          if (msg.time && syncTargetSeries) {{
+            chart.setCrosshairPosition(0, msg.time, syncTargetSeries);
+          }} else {{
+            chart.clearCrosshairPosition();
+          }}
+        }} catch (e) {{
+          // 範囲外日付などの例外を安全に吸収
+        }} finally {{
+          isExternalCrosshair = false;
+        }}
+      }} else if (msg.type === "pin") {{
+        pinnedTime = msg.time || null;
+        updatePinLine();
+      }} else if (msg.type === "range" && msg.range) {{
+        isExternalRange = true;
+        try {{
+          chart.timeScale().setVisibleLogicalRange(msg.range);
+        }} catch (e) {{
+        }} finally {{
+          isExternalRange = false;
+        }}
+        updatePinLine();
+      }}
+    }};
+  }} else {{
+    chart.timeScale().subscribeVisibleLogicalRangeChange(() => {{
+      updatePinLine();
+    }});
+  }}
+
+  if (typeof ResizeObserver !== "undefined") {{
+    new ResizeObserver(() => {{
+      if (container.clientWidth > 0) {{
+        chart.applyOptions({{ width: container.clientWidth }});
+        updatePinLine();
+      }}
+    }}).observe(container);
+  }}
+}})();
+</script>
+</body>
+</html>
+"""
+    components.html(html_code, height=height + 4, scrolling=False)
+
+
+# =====================================================================
 # 🚀 マーケット情報専用のLWC描画関数群
 # =====================================================================
 
@@ -492,9 +857,25 @@ def render_lwc_dual_line_chart(
 def render_lwc_area_chart(
     series_definitions: list,
     height: int = 160,
-    key: str = "area_chart"
+    key: str = "area_chart",
+    common_dates: list = None,
+    sync_group: str = None,
+    right_offset: int = 2,
+    price_scale_min_width: int = 65
 ):
     """信用比率・NAAIM指数・信用残高などのエリア／ラインチャートを描画します。"""
+    if sync_group is not None or common_dates is not None:
+        render_lwc_synced_chart(
+            series_definitions=series_definitions,
+            common_dates=common_dates,
+            height=height,
+            right_offset=right_offset,
+            price_scale_min_width=price_scale_min_width,
+            sync_group=sync_group,
+            key=key
+        )
+        return
+
     chart_options = _lwc_base_options(height=height, right_offset=8)
     chart_def = {
         "chart": chart_options,
@@ -585,7 +966,7 @@ def render_lwc_saitei_with_thresholds(
                 "options": {
                     "color": "#ef5350",
                     "lineWidth": 1,
-                    "lineStyle": 2,  # 破線
+                    "lineStyle": 2,
                     "priceLineVisible": False,
                     "lastValueVisible": False,
                     "crosshairMarkerVisible": False,
@@ -598,7 +979,7 @@ def render_lwc_saitei_with_thresholds(
                 "options": {
                     "color": "#42a5f5",
                     "lineWidth": 1,
-                    "lineStyle": 2,  # 破線
+                    "lineStyle": 2,
                     "priceLineVisible": False,
                     "lastValueVisible": False,
                     "crosshairMarkerVisible": False,
@@ -615,7 +996,10 @@ def render_lwc_saitei_with_thresholds(
 def render_lwc_investor_type_chart(
     df_investor: pd.DataFrame, 
     height: int = 180, 
-    key: str = "investor_chart"
+    key: str = "investor_chart",
+    common_dates: list = None,
+    sync_group: str = None,
+    show_series_title: bool = True
 ):
     """
     投資部門別（海外勢・事業法人・個人信用）の週間純売買動向（億円）を
@@ -625,8 +1009,10 @@ def render_lwc_investor_type_chart(
         st.caption("データなし")
         return
 
-    df_sorted = df_investor.sort_values("date").reset_index(drop=True)
-    times = _to_lwc_time(pd.to_datetime(df_sorted["date"]))
+    df_sorted = df_investor.copy()
+    df_sorted["date"] = pd.to_datetime(df_sorted["date"])
+    df_sorted = df_sorted.drop_duplicates(subset=["date"], keep="last").sort_values("date").reset_index(drop=True)
+    times = _to_lwc_time(df_sorted["date"])
 
     foreign_data = []
     corp_data = []
@@ -638,45 +1024,63 @@ def render_lwc_investor_type_chart(
         m_val = r.get("個人信用_差引(億円)", 0.0)
 
         f_color = "rgba(38, 166, 154, 0.85)" if f_val >= 0 else "rgba(239, 83, 80, 0.85)"
-        foreign_data.append({"time": t, "value": float(f_val), "color": f_color})
-        corp_data.append({"time": t, "value": float(c_val)})
-        margin_data.append({"time": t, "value": float(m_val)})
+        if not pd.isna(f_val):
+            foreign_data.append({"time": t, "value": float(f_val), "color": f_color})
+        if not pd.isna(c_val):
+            corp_data.append({"time": t, "value": float(c_val)})
+        if not pd.isna(m_val):
+            margin_data.append({"time": t, "value": float(m_val)})
+
+    series_defs = [
+        {
+            "type": "Histogram",
+            "data": foreign_data,
+            "options": {
+                "priceFormat": {"type": "volume"},
+                "title": "海外投資家 純売買" if show_series_title else "",
+                "priceLineVisible": False,
+                "lastValueVisible": True,
+            }
+        },
+        {
+            "type": "Line",
+            "data": corp_data,
+            "options": {
+                "color": "#ab47bc",
+                "lineWidth": 2,
+                "title": "事業法人(自社株買い)" if show_series_title else "",
+                "priceLineVisible": False,
+                "lastValueVisible": False if not show_series_title else True,
+            }
+        },
+        {
+            "type": "Line",
+            "data": margin_data,
+            "options": {
+                "color": "#ffa726",
+                "lineWidth": 1,
+                "lineStyle": 1,
+                "title": "個人信用" if show_series_title else "",
+                "priceLineVisible": False,
+                "lastValueVisible": False if not show_series_title else True,
+            }
+        }
+    ]
+
+    if sync_group is not None or common_dates is not None:
+        render_lwc_synced_chart(
+            series_definitions=series_defs,
+            common_dates=common_dates,
+            height=height,
+            sync_group=sync_group,
+            key=key
+        )
+        return
 
     chart_options = _lwc_base_options(height=height, right_offset=5)
     chart_def = {
         "chart": chart_options,
-        "series": [
-            {
-                "type": "Histogram",
-                "data": foreign_data,
-                "options": {
-                    "priceFormat": {"type": "volume"},
-                    "title": "海外投資家 純売買",
-                    "lastValueVisible": True,
-                }
-            },
-            {
-                "type": "Line",
-                "data": corp_data,
-                "options": {
-                    "color": "#ab47bc",  # 紫（自社株買い）
-                    "lineWidth": 2,
-                    "title": "事業法人(自社株買い)",
-                    "lastValueVisible": True,
-                }
-            },
-            {
-                "type": "Line",
-                "data": margin_data,
-                "options": {
-                    "color": "#ffa726",  # 橙（個人逆張り）
-                    "lineWidth": 1,
-                    "lineStyle": 1,
-                    "title": "個人信用",
-                    "lastValueVisible": True,
-                }
-            }
-        ]
+        "series": series_defs
     }
     try:
         renderLightweightCharts([chart_def], key=key)
@@ -689,7 +1093,9 @@ def render_lwc_macro_mini(
     is_area: bool = False, 
     color: str = "#42a5f5", 
     height: int = 140, 
-    key: str = "macro_mini"
+    key: str = "macro_mini",
+    common_dates: list = None,
+    sync_group: str = None
 ):
     """マクロ指標グリッド用の軽量ミニチャートを描画します。"""
     if df is None or df.empty or "close" not in df.columns:
@@ -713,6 +1119,20 @@ def render_lwc_macro_mini(
             "topColor": "rgba(171, 71, 188, 0.35)" if color == "#ab47bc" else "rgba(66, 165, 245, 0.35)",
             "bottomColor": "rgba(171, 71, 188, 0.03)" if color == "#ab47bc" else "rgba(66, 165, 245, 0.03)",
         })
+
+    if sync_group is not None or common_dates is not None:
+        render_lwc_synced_chart(
+            series_definitions=[{
+                "type": series_type,
+                "data": data,
+                "options": series_options
+            }],
+            common_dates=common_dates,
+            height=height,
+            sync_group=sync_group,
+            key=key
+        )
+        return
 
     chart_options = _lwc_base_options(height=height, right_offset=5)
     chart_def = {
