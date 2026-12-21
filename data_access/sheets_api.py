@@ -181,7 +181,7 @@ def load_sector_master_from_sheets(is_jp: bool) -> dict:
     
     sheet_name = "sector_JP" if is_jp else "sector_US"
     try:
-        hidden_sectors = set()
+        hidden_sectors = {"旧ETF構成"}
         try:
             ws_manual = sh.worksheet(settings.EXTRA_TICKERS_SHEET)
             manual_records = ws_manual.get_all_values()
@@ -852,7 +852,7 @@ def sync_etf_sectors_consolidated(is_jp: bool = True) -> dict:
                         "備考": jpx_name_map.get(d_code, "旧ETF構成（自動退避）"),
                         "ETFコード": "",
                         "ファンド": "",
-                        "非表示": "OFF"
+                        "非表示": "ON"
                     })
 
             if rows_to_add:
