@@ -579,7 +579,7 @@ def render_lwc_candle_mini(
         st.caption(f"描画エラー: {e}")
 
 # =====================================================================
-# 🔗 【新設】連動対応カスタムLWCレンダラー（BroadcastChannel同期 + ピン留め）
+# 🔗 【新設】連動対応カスタムLWCレンダラー（BroadcastChannel一方向同期 + ピン留め）
 # =====================================================================
 
 def render_lwc_synced_chart(
@@ -597,7 +597,7 @@ def render_lwc_synced_chart(
       - 共通基準カレンダー（透明ダミーシリーズ）によるX軸日付位置の統一
       - マウスホバー時の縦破線連動（横線は非表示）
       - クリックによる黄色ピン留め縦線の表示・解除（全チャート連動）
-      - ホイールズーム・ドラッグパンによる表示範囲（LogicalRange）連動
+      - ホイールズーム・ドラッグパンによる表示範囲（一方向同期でガタつき防止）
     """
     if not series_definitions:
         st.caption("データなし")
@@ -737,6 +737,7 @@ def render_lwc_synced_chart(
       background: {{ type: "solid", color: "transparent" }},
       textColor: "#9e9e9e",
       fontSize: 10,
+      attributionLogo: false,
     }},
     grid: {{
       vertLines: {{ color: "rgba(128,128,128,0.12)" }},
@@ -843,11 +844,44 @@ def render_lwc_synced_chart(
   if (syncGroup && typeof BroadcastChannel !== "undefined") {{
     const channel = new BroadcastChannel("lwc_sync_" + syncGroup);
     let isExternalCrosshair = false;
-    let isExternalRange = false;
     let crosshairRafId = null;
     let pendingCrosshairTime = null;
+
+    // 一方向範囲同期用の主導権＆クールダウン管理
+    let isPointerDown = false;
+    let userActiveUntil = 0;
+    let ignoreRangeBroadcastUntil = 0;
     let rangeRafId = null;
     let pendingRange = null;
+
+    function isUserControlling() {{
+      return isPointerDown || Date.now() < userActiveUntil;
+    }}
+
+    container.addEventListener("pointerdown", () => {{
+      isPointerDown = true;
+      userActiveUntil = Date.now() + 500;
+    }});
+    window.addEventListener("pointerup", () => {{
+      if (isPointerDown) {{
+        isPointerDown = false;
+        // ドラッグ直後の慣性スクロールを他チャートに伝えるための猶予
+        userActiveUntil = Date.now() + 400;
+      }}
+    }});
+    container.addEventListener("wheel", () => {{
+      userActiveUntil = Date.now() + 400;
+    }}, {{ passive: true }});
+    container.addEventListener("touchstart", () => {{
+      isPointerDown = true;
+      userActiveUntil = Date.now() + 500;
+    }}, {{ passive: true }});
+    window.addEventListener("touchend", () => {{
+      if (isPointerDown) {{
+        isPointerDown = false;
+        userActiveUntil = Date.now() + 400;
+      }}
+    }});
 
     chart.subscribeCrosshairMove((param) => {{
       if (isExternalCrosshair) return;
@@ -877,11 +911,17 @@ def render_lwc_synced_chart(
 
     chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {{
       updatePinLine();
-      if (isExternalRange || !range) return;
+      if (!range) return;
+      // 他チャートから受信直後のクールダウン中、またはユーザー操作中でない場合は送信しない
+      if (Date.now() < ignoreRangeBroadcastUntil) return;
+      if (!isUserControlling()) return;
+
       pendingRange = range;
       if (!rangeRafId) {{
         rangeRafId = requestAnimationFrame(() => {{
           rangeRafId = null;
+          if (Date.now() < ignoreRangeBroadcastUntil) return;
+          if (!isUserControlling()) return;
           channel.postMessage({{ type: "range", sender: chartId, range: pendingRange }});
         }});
       }}
@@ -907,12 +947,13 @@ def render_lwc_synced_chart(
         pinnedTime = msg.time || null;
         updatePinLine();
       }} else if (msg.type === "range" && msg.range) {{
-        isExternalRange = true;
+        // 自分が操作中の場合は他チャートからの範囲上書きを完全に無視（ガタつき防止）
+        if (isUserControlling()) return;
+        // 受信後250ms間はエコーバックをブロック
+        ignoreRangeBroadcastUntil = Date.now() + 250;
         try {{
           chart.timeScale().setVisibleLogicalRange(msg.range);
         }} catch (e) {{
-        }} finally {{
-          isExternalRange = false;
         }}
         updatePinLine();
       }}
