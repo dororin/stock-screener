@@ -374,6 +374,142 @@ def build_lwc_candle_chart(
 
     return {"chart": _lwc_base_options(height=height), "series": series}
 
+def build_lwc_line_chart(
+    price_series: pd.Series,
+    sma25: pd.Series = None,
+    sma75: pd.Series = None,
+    sma200: pd.Series = None,
+    sma_fast: pd.Series = None,
+    sma_slow: pd.Series = None,
+    wvf_lit: pd.Series = None,
+    volume_series=None,
+    height: int = 160,
+    is_jp: bool = True
+) -> dict:
+    """折れ線＋SMA＋下部重ね合わせ出来高（売買代金）のLWCチャート定義を生成します。"""
+    if price_series is None or price_series.empty:
+        return {}
+
+    price_format = detect_price_format(price_series, is_jp=is_jp)
+
+    if sma75 is None and sma_fast is not None:
+        sma75 = sma_fast
+    if sma200 is None and sma_slow is not None:
+        sma200 = sma_slow
+
+    series = []
+
+    # 1. 移動平均線
+    if sma200 is not None and not sma200.dropna().empty:
+        st_times = _to_lwc_time(sma200.index)
+        series.append({
+            "type": "Line",
+            "data": [{"time": t, "value": round(float(v), 2)} for t, v in zip(st_times, sma200.values) if not pd.isna(v)],
+            "options": {
+                "color": "rgba(171, 71, 188, 0.80)",
+                "lineWidth": 1,
+                "title": "",
+                "priceLineVisible": False,
+                "lastValueVisible": False,
+                "crosshairMarkerVisible": False,
+                "priceFormat": price_format,
+            },
+        })
+
+    if sma75 is not None and not sma75.dropna().empty:
+        st_times = _to_lwc_time(sma75.index)
+        series.append({
+            "type": "Line",
+            "data": [{"time": t, "value": round(float(v), 2)} for t, v in zip(st_times, sma75.values) if not pd.isna(v)],
+            "options": {
+                "color": "rgba(255, 167, 38, 0.75)",
+                "lineWidth": 1,
+                "title": "",
+                "priceLineVisible": False,
+                "lastValueVisible": False,
+                "crosshairMarkerVisible": False,
+                "priceFormat": price_format,
+            },
+        })
+
+    if sma25 is not None and not sma25.dropna().empty:
+        s25_times = _to_lwc_time(sma25.index)
+        series.append({
+            "type": "Line",
+            "data": [{"time": t, "value": round(float(v), 2)} for t, v in zip(s25_times, sma25.values) if not pd.isna(v)],
+            "options": {
+                "color": "rgba(239, 83, 80, 0.75)",
+                "lineWidth": 1,
+                "title": "",
+                "priceLineVisible": False,
+                "lastValueVisible": False,
+                "crosshairMarkerVisible": False,
+                "priceFormat": price_format,
+            },
+        })
+
+    # 2. 価格ライン
+    times = _to_lwc_time(price_series.index)
+    price_data = [
+        {"time": t, "value": round(float(v), 2)}
+        for t, v in zip(times, price_series.values) if not pd.isna(v)
+    ]
+    series.append({
+        "type": "Line",
+        "data": price_data,
+        "options": {
+            "color": "#42a5f5",
+            "lineWidth": 2,
+            "priceFormat": price_format,
+            "priceLineVisible": False,
+            "lastValueVisible": True,
+            "crosshairMarkerVisible": True,
+        },
+    })
+
+    # 3. 出来高・売買代金ヒストグラム
+    if isinstance(volume_series, list) and len(volume_series) > 0:
+        series.append({
+            "type": "Histogram",
+            "data": volume_series,
+            "options": {
+                "priceFormat": {"type": "price", "precision": 2, "minMove": 0.01},
+                "priceScaleId": "",
+                "priceLineVisible": False,
+                "lastValueVisible": False,
+            },
+        })
+    elif isinstance(volume_series, pd.Series) and not volume_series.empty:
+        wvf_map = {}
+        if wvf_lit is not None and not wvf_lit.empty:
+            for wt, wv in zip(_to_lwc_time(wvf_lit.index), wvf_lit.values):
+                wvf_map[wt] = bool(wv) if not pd.isna(wv) else False
+
+        vol_times = _to_lwc_time(volume_series.index)
+        price_diff = price_series.diff()
+        vol_data = []
+        for t, val, diff in zip(vol_times, volume_series.values, price_diff.values):
+            if pd.isna(val):
+                continue
+            if wvf_map.get(t, False):
+                color = "rgba(0, 230, 118, 0.95)"
+            else:
+                color = "rgba(38, 166, 154, 0.25)" if (pd.isna(diff) or diff >= 0) else "rgba(239, 83, 80, 0.25)"
+            vol_data.append({"time": t, "value": float(val), "color": color})
+
+        series.append({
+            "type": "Histogram",
+            "data": vol_data,
+            "options": {
+                "priceFormat": {"type": "volume"},
+                "priceScaleId": "",
+                "priceLineVisible": False,
+                "lastValueVisible": False,
+            },
+        })
+
+    return {"chart": _lwc_base_options(height=height), "series": series}
+
 def render_lwc_sector_mini(
     price_series: pd.Series, 
     sma25: pd.Series = None,
@@ -382,7 +518,7 @@ def render_lwc_sector_mini(
     sma_fast: pd.Series = None, 
     sma_slow: pd.Series = None, 
     wvf_lit: pd.Series = None, 
-    volume_series: pd.Series = None, 
+    volume_series = None, 
     key: str = "lwc", 
     height: int = 160, 
     is_jp: bool = True
@@ -764,7 +900,6 @@ def render_lwc_synced_chart(
             chart.clearCrosshairPosition();
           }}
         }} catch (e) {{
-          // 範囲外日付などの例外を安全に吸収
         }} finally {{
           isExternalCrosshair = false;
         }}
