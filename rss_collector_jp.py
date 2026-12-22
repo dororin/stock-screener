@@ -54,10 +54,14 @@ RSS_INTERVAL_MAP = {
     "1m": "1M"
 }
 
+# COMビジー発生時に直後のクールダウンを延長するためのフラグ
+_com_busy_detected = False
+
 
 # ─── 🛠️ COM通信の防護用自動リトライラッパー ───
 def execute_com_safely(func, *args, max_retries=5, delay=1.0):
     """COM呼び出し時にビジーや拒否のエラーが発生した場合に安全に待機・再試行するラッパー"""
+    global _com_busy_detected
     last_ex = None
     for attempt in range(1, max_retries + 1):
         try:
@@ -66,6 +70,7 @@ def execute_com_safely(func, *args, max_retries=5, delay=1.0):
             last_ex = e
             hresult = e.hresult
             if hresult in [-2147418111, -2147352567]:
+                _com_busy_detected = True
                 print(f"    ⚠️ [COMビジー検出] リトライ #{attempt}/{max_retries}. {delay}秒待機後に再試行します。")
                 time.sleep(delay)
             else:
@@ -74,6 +79,16 @@ def execute_com_safely(func, *args, max_retries=5, delay=1.0):
             raise e
     if last_ex:
         raise last_ex
+
+
+def _adaptive_sleep(normal_sec: float = 1.0, busy_sec: float = 2.0):
+    """通常時は指定秒数のみ待機し、COMビジー直後のみ長めにクールダウンする"""
+    global _com_busy_detected
+    if _com_busy_detected:
+        _com_busy_detected = False
+        time.sleep(busy_sec)
+    else:
+        time.sleep(normal_sec)
 
 
 # ─── 🧹 Excel状態監視ヘルパー ───
@@ -161,6 +176,7 @@ def measure_actual_needed_bars_with_benchmark(interval: str, last_updates_map: d
         log_func(f"  💡 過去の同期履歴がないため、デフォルト最大値（{default_limit}本）を要求します。")
         return default_limit
 
+    ws = None
     try:
         valid_dates = []
         active_tickers = set(tickers)
@@ -215,12 +231,6 @@ def measure_actual_needed_bars_with_benchmark(interval: str, last_updates_map: d
             
         if not all_loaded:
             log_func("  ⚠️ 基準銘柄(1306)の展開がタイムアウトしました。デフォルト最大値を使用します。")
-            try:
-                def delete_sheet():
-                    ws.Delete()
-                execute_com_safely(delete_sheet)
-            except Exception:
-                pass
             return default_limit
             
         try:
@@ -230,22 +240,7 @@ def measure_actual_needed_bars_with_benchmark(interval: str, last_updates_map: d
             dates_list = [row[0] for row in data_range if row and row[0] is not None]
         except Exception as e_read:
             log_func(f"  ⚠️ 基準データの読み込みに失敗しました: {e_read}。デフォルト最大値を使用します。")
-            try:
-                def delete_sheet():
-                    ws.Delete()
-                execute_com_safely(delete_sheet)
-            except Exception:
-                pass
             return default_limit
-            
-        try:
-            def delete_sheet():
-                ws.Delete()
-            execute_com_safely(delete_sheet)
-            wait_for_excel_ready(excel)
-            time.sleep(1.0)
-        except Exception:
-            pass
 
         actual_needed_bars = 0
         for dt_val in dates_list:
@@ -275,13 +270,35 @@ def measure_actual_needed_bars_with_benchmark(interval: str, last_updates_map: d
     except Exception as ex:
         log_func(f"  ⚠️ 実測算出処理中に致命的例外が発生しました: {ex}。デフォルト最大値を使用します。")
         return default_limit
+    finally:
+        if ws is not None:
+            try:
+                def clear_test_formula():
+                    ws.Cells(1, 1).Value = ""
+                execute_com_safely(clear_test_formula)
+
+                def force_calculate_clear():
+                    excel.Calculate()
+                execute_com_safely(force_calculate_clear)
+                time.sleep(0.1)
+
+                def delete_sheet():
+                    ws.Delete()
+                execute_com_safely(delete_sheet)
+
+                wait_for_excel_ready(excel)
+                _adaptive_sleep(normal_sec=1.0, busy_sec=2.0)
+            except Exception:
+                pass
 
 
 def collect_data_via_excel_rss(tickers: list, interval: str, limit_bars: int, log_func, excel, wb) -> pd.DataFrame:
-    """1バッチ内の数式を一括で書き込み、Ready監視を行いながら安全にデータ吸い出しを行います。"""
+    """1バッチ内の数式を一括で書き込み、2段階リトライ・無応答検知を行いながら安全にデータ吸い出しを行います。"""
     rss_code = RSS_INTERVAL_MAP[interval]
     batch_size = 50
     timeout = 120.0
+    no_response_timeout = 20.0  # 20秒経過しても全銘柄が未展開なら取りこぼしとみなして即リトライ
+    max_batch_attempts = 4      # 0:初回, 1:軽リトライ1, 2:軽リトライ2, 3:重いリトライ(シート作り直し)
     
     log_func(f"📡 [RSS] 【{interval}】のデータ取得を開始します... (要求バー数: {limit_bars}本 / バッチサイズ: {batch_size})")
 
@@ -296,52 +313,99 @@ def collect_data_via_excel_rss(tickers: list, interval: str, limit_bars: int, lo
         except ValueError:
             return False
 
+    def force_calculate():
+        excel.Calculate()
+
+    def cleanup_worksheet(target_ws, total_cols: int):
+        if target_ws is None:
+            return
+        try:
+            log_func("    🧹 楽天RSSのバックグラウンド通信を安全に登録解除中...")
+            clear_row = [["" for _ in range(total_cols)]]
+
+            def clear_formulas():
+                target_ws.Range(target_ws.Cells(1, 1), target_ws.Cells(1, total_cols)).Value = clear_row
+            execute_com_safely(clear_formulas)
+
+            execute_com_safely(force_calculate)
+            time.sleep(0.1)
+
+            def delete_sheet():
+                target_ws.Delete()
+            execute_com_safely(delete_sheet)
+            log_func("    🧹 バッチ用のテンポラリワークシートを物理削除しました。")
+
+            wait_for_excel_ready(excel)
+            _adaptive_sleep(normal_sec=1.0, busy_sec=2.0)
+        except Exception as e_close:
+            log_func(f"    ⚠️ シート削除時にエラー検知: {e_close}")
+
     all_downloaded_rows = []
     total_tickers = len(tickers)
     col_step = 10 
+    check_rows = min(limit_bars + 10, 3050)
 
     for b_idx in range(0, total_tickers, batch_size):
         chunk = tickers[b_idx : b_idx + batch_size]
-        batch_num = b_idx//batch_size + 1
-        total_batches = (total_tickers-1)//batch_size + 1
+        batch_num = b_idx // batch_size + 1
+        total_batches = (total_tickers - 1) // batch_size + 1
         log_func(f"  -> バッチ {batch_num} / {total_batches} ({len(chunk)} 銘柄) を処理中...")
+
+        N = len(chunk)
+        formulas_row = [["" for _ in range(N * col_step)]]
+        for i, ticker in enumerate(chunk):
+            col_idx = i * col_step
+            formulas_row[0][col_idx] = f'=RssChart(,"{ticker}","{rss_code}",{limit_bars})'
 
         ws = None
         try:
-            def add_sheet():
-                return wb.Sheets.Add()
-            ws = execute_com_safely(add_sheet)
-            
-            N = len(chunk)
-            formulas_row = [["" for _ in range(N * col_step)]]
-            for i, ticker in enumerate(chunk):
-                col_idx = i * col_step
-                formulas_row[0][col_idx] = f'=RssChart(,"{ticker}","{rss_code}",{limit_bars})'
-                
-            def write_formulas():
-                ws.Range(ws.Cells(1, 1), ws.Cells(1, N * col_step)).Value = formulas_row
-            execute_com_safely(write_formulas)
+            batch_loaded = False
+            last_unloaded_tickers = list(chunk)
 
-            def force_calculate():
-                excel.Calculate()
-            execute_com_safely(force_calculate)
-
-            start_time = time.time()
-            while True:
-                all_loaded = True
-                elapsed = time.time() - start_time
-                last_row_limit = find_last_row_by_reading(ws, 4, limit_bars + 50)
-                unloaded_tickers = []
-
-                if last_row_limit < 3:
-                    all_loaded = False
-                    unloaded_tickers = list(chunk)
+            for attempt in range(max_batch_attempts):
+                if attempt == 0:
+                    def add_sheet():
+                        return wb.Sheets.Add()
+                    ws = execute_com_safely(add_sheet)
+                elif attempt in (1, 2):
+                    log_func(f"    🔄 [軽いリトライ {attempt}/2] 数式を一旦クリアして再要求します...")
+                    clear_row = [["" for _ in range(N * col_step)]]
+                    def clear_formulas_retry():
+                        ws.Range(ws.Cells(1, 1), ws.Cells(1, N * col_step)).Value = clear_row
+                    execute_com_safely(clear_formulas_retry)
+                    execute_com_safely(force_calculate)
+                    time.sleep(2.0)
                 else:
+                    log_func("    🔄 [重いリトライ] シートを作り直して再要求します...")
+                    cleanup_worksheet(ws, N * col_step)
+                    ws = None
+                    time.sleep(1.0)
+                    def add_sheet_rebuild():
+                        return wb.Sheets.Add()
+                    ws = execute_com_safely(add_sheet_rebuild)
+
+                def write_formulas():
+                    ws.Range(ws.Cells(1, 1), ws.Cells(1, N * col_step)).Value = formulas_row
+                execute_com_safely(write_formulas)
+                execute_com_safely(force_calculate)
+
+                # 直前でCOMビジーが起きていたら少し待ってからチェック開始
+                if _com_busy_detected:
+                    _adaptive_sleep(normal_sec=0.5, busy_sec=1.5)
+
+                start_time = time.time()
+                need_retry = False
+
+                while True:
+                    elapsed = time.time() - start_time
+                    all_loaded = True
+                    unloaded_tickers = []
+
                     def get_range_values():
-                        return ws.Range(ws.Cells(1, 1), ws.Cells(last_row_limit, N * col_step)).Value
+                        return ws.Range(ws.Cells(1, 1), ws.Cells(check_rows, N * col_step)).Value
                     all_matrix = execute_com_safely(get_range_values)
 
-                    if not all_matrix or not isinstance(all_matrix, tuple):
+                    if not all_matrix or not isinstance(all_matrix, tuple) or len(all_matrix) < 3:
                         all_loaded = False
                         unloaded_tickers = list(chunk)
                     else:
@@ -365,22 +429,52 @@ def collect_data_via_excel_rss(tickers: list, interval: str, limit_bars: int, lo
                             if val_open is None or val_close is None:
                                 all_loaded = False
                                 unloaded_tickers.append(ticker)
-                        
-                if all_loaded:
-                    log_func(f"    🎉 [完了] バッチ {batch_num} 内の全銘柄のロード完了が確認されました。")
-                    break
-                
-                if unloaded_tickers:
-                    log_func(f"      ⏳ ロード未完了（待機中）: 残り {len(unloaded_tickers)} / {len(chunk)} 銘柄 {unloaded_tickers[:10]}...")
 
-                # 💡【柱4：フェイルファスト設計の維持】タイムアウト時は例外を送出し、無応答銘柄を検知
-                if elapsed > timeout:
+                    last_unloaded_tickers = unloaded_tickers
+
+                    if all_loaded:
+                        log_func(f"    🎉 [完了] バッチ {batch_num} 内の全銘柄のロード完了が確認されました。")
+                        batch_loaded = True
+                        break
+
+                    if unloaded_tickers:
+                        log_func(f"      ⏳ ロード未完了（待機中）: 残り {len(unloaded_tickers)} / {len(chunk)} 銘柄 {unloaded_tickers[:10]}...")
+
+                    # 無応答見切り（20秒経っても全銘柄が未展開なら、取りこぼしとみなして即リトライ）
+                    if len(unloaded_tickers) == len(chunk) and elapsed >= no_response_timeout:
+                        if attempt < max_batch_attempts - 1:
+                            log_func(f"    ⚠️ {no_response_timeout:.0f}秒経過しても展開が始まらないため、取りこぼしとみなしてリトライします。")
+                            need_retry = True
+                            break
+
+                    # 通常タイムアウト（120秒）
+                    if elapsed > timeout:
+                        if attempt < max_batch_attempts - 1:
+                            log_func(f"    ⚠️ 制限時間（{timeout:.0f}秒）内に完了しなかったため、リトライします。")
+                            need_retry = True
+                            break
+                        else:
+                            raise TimeoutError(
+                                f"バッチ {batch_num} のデータ展開が制限時間（{timeout}秒）内に完了しませんでした。\n"
+                                f"未展開またはエラーの可能性がある銘柄リスト: {unloaded_tickers}"
+                            )
+
+                    time.sleep(5.0)
+
+                if batch_loaded:
+                    break
+
+                if not need_retry and attempt == max_batch_attempts - 1:
                     raise TimeoutError(
-                        f"バッチ {batch_num} のデータ展開が制限時間（{timeout}秒）内に完了しませんでした。\n"
-                        f"未展開またはエラーの可能性がある銘柄リスト: {unloaded_tickers}"
+                        f"バッチ {batch_num} のデータ展開が制限時間内に完了しませんでした。\n"
+                        f"未展開またはエラーの可能性がある銘柄リスト: {last_unloaded_tickers}"
                     )
-                    
-                time.sleep(5.0)
+
+            if not batch_loaded:
+                raise TimeoutError(
+                    f"バッチ {batch_num} のデータ展開がリトライ後も完了しませんでした。\n"
+                    f"未展開またはエラーの可能性がある銘柄リスト: {last_unloaded_tickers}"
+                )
 
             log_func("    📥 メモリ吸い上げ処理を開始します...")
             for i, ticker in enumerate(chunk):
@@ -436,28 +530,7 @@ def collect_data_via_excel_rss(tickers: list, interval: str, limit_bars: int, lo
             raise e_batch
             
         finally:
-            if ws is not None:
-                try:
-                    log_func("    🧹 楽天RSSのバックグラウンド通信を安全に登録解除中...")
-                    clear_row = [["" for _ in range(len(chunk) * col_step)]]
-                    
-                    def clear_formulas():
-                        ws.Range(ws.Cells(1, 1), ws.Cells(1, len(chunk) * col_step)).Value = clear_row
-                    execute_com_safely(clear_formulas)
-                    
-                    execute_com_safely(force_calculate)
-                    time.sleep(0.1)
-                    
-                    def delete_sheet():
-                        ws.Delete()
-                    execute_com_safely(delete_sheet)
-                    log_func("    🧹 バッチ用のテンポラリワークシートを物理削除しました。")
-                    
-                    wait_for_excel_ready(excel)
-                    time.sleep(1.0)
-                except Exception as e_close:
-                    log_func(f"    ⚠️ シート削除時にエラー検知: {e_close}")
-            
+            cleanup_worksheet(ws, N * col_step)
             ws = None
             gc.collect()
 
