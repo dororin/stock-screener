@@ -60,7 +60,7 @@ _com_busy_detected = False
 
 # ─── 🛠️ COM通信の防護用自動リトライラッパー ───
 def execute_com_safely(func, *args, max_retries=5, delay=1.0):
-    """COM呼び出し時にビジーや拒否のエラーが発生した場合に安全に待機・再試行するラッパー"""
+    """COM呼び出し時にビジーや一時的なプロパティ解決失敗が発生した場合に安全に待機・再試行するラッパー"""
     global _com_busy_detected
     last_ex = None
     for attempt in range(1, max_retries + 1):
@@ -75,6 +75,12 @@ def execute_com_safely(func, *args, max_retries=5, delay=1.0):
                 time.sleep(delay)
             else:
                 raise e
+        except AttributeError as e:
+            # Excel計算タイミング等による一時的な Range.Value 解決エラーもリトライ対象にする
+            last_ex = e
+            _com_busy_detected = True
+            print(f"    ⚠️ [COM一時エラー検出: {e}] リトライ #{attempt}/{max_retries}. {delay}秒待機後に再試行します。")
+            time.sleep(delay)
         except Exception as e:
             raise e
     if last_ex:
@@ -360,7 +366,7 @@ def collect_data_via_excel_rss(tickers: list, interval: str, limit_bars: int, lo
     total_tickers = len(tickers)
     col_step = 10
     max_total_cols = batch_size * col_step
-    check_rows = min(limit_bars + 10, 3050)
+    check_rows = min(limit_bars + 20, 3050)
 
     ws = None
     try:
@@ -384,6 +390,7 @@ def collect_data_via_excel_rss(tickers: list, interval: str, limit_bars: int, lo
                 formulas_row[0][col_idx] = f'=RssChart(,"{ticker}","{rss_code}",{limit_bars})'
 
             batch_loaded = False
+            completed_matrix = None
             last_unloaded_tickers = list(chunk)
 
             for attempt in range(max_batch_attempts):
@@ -454,6 +461,7 @@ def collect_data_via_excel_rss(tickers: list, interval: str, limit_bars: int, lo
 
                     if all_loaded:
                         log_func(f"    🎉 [完了] バッチ {batch_num} 内の全銘柄のロード完了が確認されました。")
+                        completed_matrix = all_matrix
                         batch_loaded = True
                         break
 
@@ -497,31 +505,21 @@ def collect_data_via_excel_rss(tickers: list, interval: str, limit_bars: int, lo
                         f"未展開またはエラーの可能性がある銘柄リスト: {last_unloaded_tickers}"
                     )
 
-            if not batch_loaded:
+            if not batch_loaded or completed_matrix is None:
                 raise TimeoutError(
                     f"バッチ {batch_num} のデータ展開がリトライ後も完了しませんでした。\n"
                     f"未展開またはエラーの可能性がある銘柄リスト: {last_unloaded_tickers}"
                 )
 
-            log_func("    📥 メモリ吸い上げ処理を開始します...")
+            log_func("    📥 メモリ吸い上げ処理を開始します（一括取得済みデータから高速抽出）...")
+            data_rows_only = completed_matrix[1:]
             for i, ticker in enumerate(chunk):
-                col_idx = i * col_step + 1
-                last_row = find_last_row_by_reading(ws, col_idx + 3, limit_bars + 50)
-                
-                if last_row < 2:
-                    continue
-
+                start_c = i * col_step
+                end_c = start_c + 10
                 try:
-                    def get_ticker_data():
-                        return ws.Range(ws.Cells(1, col_idx), ws.Cells(last_row, col_idx + 9)).Value
-                    data_range = execute_com_safely(get_ticker_data)
-                    
-                    if not data_range or not isinstance(data_range, tuple):
-                        continue
-                    
-                    df_item = pd.DataFrame(list(data_range))
+                    ticker_rows = [row[start_c:end_c] for row in data_rows_only]
+                    df_item = pd.DataFrame(ticker_rows)
                     if len(df_item.columns) >= 10:
-                        df_item = df_item.iloc[1:, :]
                         df_extracted = pd.DataFrame()
                         
                         if interval == "1d":
@@ -547,10 +545,12 @@ def collect_data_via_excel_rss(tickers: list, interval: str, limit_bars: int, lo
                             all_downloaded_rows.append(df_extracted)
                             log_func(f"      ✅ {ticker}: {after_cnt:,} 行パース完了")
                     
-                    del data_range, df_item, df_extracted
+                    del df_item
                 except Exception as ex:
                     log_func(f"      🚨 銘柄 [{ticker}] の吸い上げ中に例外エラー: {ex}")
                     raise ex
+
+            del completed_matrix, data_rows_only
 
             # 最終バッチ以外はシートを消さず、数式クリア＆待機のみで次のバッチへ引き継ぐ
             if batch_num < total_batches:
