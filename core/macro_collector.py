@@ -24,85 +24,127 @@ TV_NBARS_MAPPING = {
     "全期間": 3000
 }
 
+# TradingView優先で取得するマクロ指標のマッピング {ラベル: (symbol, exchange)}
+TV_MACRO_SYMBOLS = {
+    "USD/JPY": ("USDJPY", "FX_IDC"),
+    "ドル指数": ("DXY", "TVC"),
+    "米10年金利": ("US10Y", "TVC"),
+    "米2年金利": ("US02Y", "TVC"),
+    "VIX指数": ("VIX", "TVC"),
+    "S&P500": ("SPX", "TVC"),
+    "NASDAQ100": ("NDX", "TVC"),
+    "SOX指数": ("SOX", "NASDAQ"),
+}
 
-def _fetch_nikkei225_via_tvdatafeed(period_label: str = "1年") -> pd.DataFrame:
+
+def _fetch_tv_daily_df(
+    tv,
+    symbol: str,
+    exchange: str,
+    n_bars: int = 600,
+    tz_name: str = "America/New_York",
+    add_sma: bool = False
+) -> pd.DataFrame:
     """
-    tvDatafeed を用いて日経平均（TVC:NI225）の日足データを取得し、
-    SMA(25/75/200) を付与して返します。失敗時は空の DataFrame を返します。
+    tvDatafeed を用いて指定シンボルの日足データを取得します。
+    失敗時は空の DataFrame を返します。
     """
-    try:
-        from tvDatafeed import TvDatafeed, Interval
-    except Exception as e:
-        print(f"⚠️ [macro_collector] tvDatafeed のインポートに失敗: {e}")
+    if tv is None:
         return pd.DataFrame()
 
-    n_bars = TV_NBARS_MAPPING.get(period_label, 600)
     try:
-        tv = TvDatafeed()
+        from tvDatafeed import Interval
         df_tv = tv.get_hist(
-            symbol="NI225",
-            exchange="TVC",
+            symbol=symbol,
+            exchange=exchange,
             interval=Interval.in_daily,
             n_bars=n_bars
         )
         if df_tv is None or df_tv.empty:
             return pd.DataFrame()
 
-        df_nk = df_tv.reset_index().copy()
-        df_nk.columns = [str(c).lower().strip() for c in df_nk.columns]
-        date_col = next((c for c in df_nk.columns if "date" in c or "time" in c or "index" in c), None)
+        df_out = df_tv.reset_index().copy()
+        df_out.columns = [str(c).lower().strip() for c in df_out.columns]
+        date_col = next((c for c in df_out.columns if "date" in c or "time" in c or "index" in c), None)
         if not date_col:
             return pd.DataFrame()
 
-        df_nk = df_nk.rename(columns={date_col: "date"})
-        dt_series = pd.to_datetime(df_nk["date"], errors="coerce")
+        df_out = df_out.rename(columns={date_col: "date"})
+        dt_series = pd.to_datetime(df_out["date"], errors="coerce")
         if getattr(dt_series.dt, "tz", None) is not None:
-            dt_series = dt_series.dt.tz_convert("Asia/Tokyo").dt.tz_localize(None)
-        df_nk["date"] = dt_series.dt.normalize()
+            dt_series = dt_series.dt.tz_convert(tz_name).dt.tz_localize(None)
+        df_out["date"] = dt_series.dt.normalize()
 
         for num_c in ["open", "high", "low", "close", "volume"]:
-            if num_c in df_nk.columns:
-                df_nk[num_c] = pd.to_numeric(df_nk[num_c], errors="coerce")
+            if num_c in df_out.columns:
+                df_out[num_c] = pd.to_numeric(df_out[num_c], errors="coerce")
 
-        df_nk = (
-            df_nk.dropna(subset=["date", "close"])
+        df_out = (
+            df_out.dropna(subset=["date", "close"])
             .drop_duplicates(subset=["date"], keep="last")
             .sort_values("date")
             .reset_index(drop=True)
         )
-        if df_nk.empty:
+        if df_out.empty:
             return pd.DataFrame()
 
-        df_nk["sma25"] = df_nk["close"].rolling(window=25, min_periods=1).mean()
-        df_nk["sma75"] = df_nk["close"].rolling(window=75, min_periods=1).mean()
-        df_nk["sma200"] = df_nk["close"].rolling(window=200, min_periods=1).mean()
-        return df_nk
+        if add_sma:
+            df_out["sma25"] = df_out["close"].rolling(window=25, min_periods=1).mean()
+            df_out["sma75"] = df_out["close"].rolling(window=75, min_periods=1).mean()
+            df_out["sma200"] = df_out["close"].rolling(window=200, min_periods=1).mean()
+
+        return df_out
     except Exception as e:
-        print(f"⚠️ [macro_collector] tvDatafeed 日経平均取得失敗（yfinanceへフォールバック）: {e}")
+        print(f"⚠️ [macro_collector] tvDatafeed {exchange}:{symbol} 取得失敗（yfinanceへフォールバック）: {e}")
         return pd.DataFrame()
+
+
+def _fetch_nikkei225_via_tvdatafeed(period_label: str = "1年", tv=None) -> pd.DataFrame:
+    """
+    tvDatafeed を用いて日経平均（TVC:NI225）の日足データを取得し、
+    SMA(25/75/200) を付与して返します。失敗時は空の DataFrame を返します。
+    """
+    if tv is None:
+        try:
+            from tvDatafeed import TvDatafeed
+            tv = TvDatafeed()
+        except Exception as e:
+            print(f"⚠️ [macro_collector] tvDatafeed のインポート/初期化に失敗: {e}")
+            return pd.DataFrame()
+
+    n_bars = TV_NBARS_MAPPING.get(period_label, 600)
+    return _fetch_tv_daily_df(
+        tv=tv,
+        symbol="NI225",
+        exchange="TVC",
+        n_bars=n_bars,
+        tz_name="Asia/Tokyo",
+        add_sma=True
+    )
 
 
 @st.cache_data(ttl=600, show_spinner=False)
 def fetch_macro_market_data_ondemand(period_label: str = "1年") -> dict:
     """
-    マクロ監視指標（為替、金利、信用スプレッド、指数、コモディティ）は yfinance から取得し、
-    日経平均（^N225）は tvDatafeed（失敗時は yfinance フォールバック）で取得して
-    メモリキャッシュ（TTL: 10分）します。
+    マクロ監視指標を取得し、メモリキャッシュ（TTL: 10分）します。
+    - コモディティ（WTI原油、ゴールド、銅先物）: yfinance から取得
+    - 日経平均・為替・金利・信用スプレッド・VIX・米国株指数:
+      tvDatafeed（TradingView）を優先取得し、失敗時は yfinance にフォールバック
     """
     period_yf = PERIOD_MAPPING.get(period_label, "1y")
-    
-    # ダウンロード対象シンボルのリスト化
+    n_bars = TV_NBARS_MAPPING.get(period_label, 600)
+
+    # 1. yfinance 用ダウンロード対象シンボルのリスト化（コモディティ＋フォールバック用）
     symbols_to_fetch = set()
     for item in settings.MACRO_WATCHLIST.values():
         sym = item["symbol"]
         if sym != "HYG_LQD":
             symbols_to_fetch.add(sym)
-            
-    # 合成指標および日経平均（フォールバック用）の追加
+
     symbols_to_fetch.add("HYG")
     symbols_to_fetch.add("LQD")
     symbols_to_fetch.add("^N225")
-    
+
     tickers_list = sorted(list(symbols_to_fetch))
 
     raw_dfs = {}
@@ -133,20 +175,20 @@ def fetch_macro_market_data_ondemand(period_label: str = "1年") -> dict:
                         return pd.DataFrame()
                 else:
                     sub = df_download.copy()
-                
+
                 sub = sub.dropna(how="all").reset_index()
                 sub.columns = [str(c).lower().strip() for c in sub.columns]
                 date_col = next((c for c in sub.columns if "date" in c or "time" in c or "index" in c), None)
                 if not date_col:
                     return pd.DataFrame()
-                
+
                 sub = sub.rename(columns={date_col: "date"})
                 sub["date"] = pd.to_datetime(sub["date"]).dt.tz_localize(None)
-                
+
                 for num_c in ["open", "high", "low", "close", "volume"]:
                     if num_c in sub.columns:
                         sub[num_c] = pd.to_numeric(sub[num_c], errors="coerce")
-                
+
                 sub = sub.dropna(subset=["date", "close"]).sort_values("date").reset_index(drop=True)
                 return sub
             except Exception:
@@ -157,20 +199,57 @@ def fetch_macro_market_data_ondemand(period_label: str = "1年") -> dict:
             if not df_sym.empty:
                 raw_dfs[sym] = df_sym
 
+    # 2. tvDatafeed クライアントの初期化（1回だけ生成して使い回す）
+    tv = None
+    try:
+        from tvDatafeed import TvDatafeed
+        tv = TvDatafeed()
+    except Exception as e:
+        print(f"⚠️ [macro_collector] tvDatafeed のインポート/初期化に失敗（全指標yfinanceフォールバック）: {e}")
+
     result_dict = {}
 
-    # 1. 各マクロウォッチリスト指標の紐付け
+    # 3. 各マクロウォッチリスト指標の紐付け（TV優先対象はTV取得、失敗時のみyfinance）
     for label, meta in settings.MACRO_WATCHLIST.items():
         sym = meta["symbol"]
         if sym == "HYG_LQD":
             continue
+
+        if label in TV_MACRO_SYMBOLS and tv is not None:
+            tv_sym, tv_exch = TV_MACRO_SYMBOLS[label]
+            df_tv = _fetch_tv_daily_df(
+                tv=tv,
+                symbol=tv_sym,
+                exchange=tv_exch,
+                n_bars=n_bars,
+                tz_name="America/New_York",
+                add_sma=False
+            )
+            if not df_tv.empty:
+                result_dict[label] = df_tv
+                continue
+
+        # コモディティ、または tvDatafeed 失敗時のフォールバック
         if sym in raw_dfs:
             result_dict[label] = raw_dfs[sym]
 
-    # 2. 合成指標 HYG/LQD レシオの算出
-    if "HYG" in raw_dfs and "LQD" in raw_dfs:
-        df_hyg = raw_dfs["HYG"][["date", "close"]].rename(columns={"close": "hyg_close"})
-        df_lqd = raw_dfs["LQD"][["date", "close"]].rename(columns={"close": "lqd_close"})
+    # 4. 合成指標 HYG/LQD レシオの算出（tvDatafeed優先、失敗時はyfinanceフォールバック）
+    df_hyg_tv = pd.DataFrame()
+    df_lqd_tv = pd.DataFrame()
+    if tv is not None:
+        df_hyg_tv = _fetch_tv_daily_df(tv, symbol="HYG", exchange="AMEX", n_bars=n_bars, tz_name="America/New_York")
+        df_lqd_tv = _fetch_tv_daily_df(tv, symbol="LQD", exchange="NASDAQ", n_bars=n_bars, tz_name="America/New_York")
+
+    if not df_hyg_tv.empty and not df_lqd_tv.empty:
+        df_hyg_src = df_hyg_tv
+        df_lqd_src = df_lqd_tv
+    else:
+        df_hyg_src = raw_dfs.get("HYG", pd.DataFrame())
+        df_lqd_src = raw_dfs.get("LQD", pd.DataFrame())
+
+    if not df_hyg_src.empty and not df_lqd_src.empty:
+        df_hyg = df_hyg_src[["date", "close"]].rename(columns={"close": "hyg_close"})
+        df_lqd = df_lqd_src[["date", "close"]].rename(columns={"close": "lqd_close"})
         merged_ratio = pd.merge(df_hyg, df_lqd, on="date", how="inner").sort_values("date")
         if not merged_ratio.empty:
             merged_ratio["close"] = merged_ratio["hyg_close"] / merged_ratio["lqd_close"].replace(0, np.nan)
@@ -179,8 +258,8 @@ def fetch_macro_market_data_ondemand(period_label: str = "1年") -> dict:
             merged_ratio["low"] = merged_ratio["close"]
             result_dict["信用スプレッド"] = merged_ratio[["date", "open", "high", "low", "close"]].dropna().reset_index(drop=True)
 
-    # 3. 日経平均（^N225）：tvDatafeed 優先、失敗時は yfinance フォールバック
-    df_nk_tv = _fetch_nikkei225_via_tvdatafeed(period_label)
+    # 5. 日経平均（^N225）：tvDatafeed 優先、失敗時は yfinance フォールバック
+    df_nk_tv = _fetch_nikkei225_via_tvdatafeed(period_label, tv=tv)
     if not df_nk_tv.empty:
         result_dict["^N225"] = df_nk_tv
     elif "^N225" in raw_dfs:
