@@ -294,7 +294,7 @@ def measure_actual_needed_bars_with_benchmark(interval: str, last_updates_map: d
                 execute_com_safely(delete_sheet)
 
                 wait_for_excel_ready(excel)
-                _adaptive_sleep(normal_sec=1.0, busy_sec=2.0)
+                _adaptive_sleep(normal_sec=3.0, busy_sec=5.0)
             except Exception:
                 pass
 
@@ -304,8 +304,9 @@ def collect_data_via_excel_rss(tickers: list, interval: str, limit_bars: int, lo
     1時間足につき1枚のワークシートを使い回しながら数式を書き込み、
     無応答(20秒)・停滞(30秒)検知と2段階リトライで安全にデータ吸い出しを行います。
     """
+    global _com_busy_detected
     rss_code = RSS_INTERVAL_MAP[interval]
-    batch_size = 50
+    batch_size = 25
     timeout = 120.0
     no_response_timeout = 20.0  # 20秒経過しても全銘柄が未展開なら、取りこぼしとみなして即リトライ
     stall_timeout = 30.0        # 一部展開後に30秒間まったく進捗しなければ即リトライ
@@ -327,7 +328,7 @@ def collect_data_via_excel_rss(tickers: list, interval: str, limit_bars: int, lo
     def force_calculate():
         excel.Calculate()
 
-    def clear_sheet_formulas(target_ws, total_cols: int, wait_normal: float = 1.5, wait_busy: float = 2.5):
+    def clear_sheet_formulas(target_ws, total_cols: int, wait_normal: float = 4.0, wait_busy: float = 6.0):
         """シートを削除せずに数式だけをクリアし、RSS通信登録を安全に解除して待機する"""
         if target_ws is None:
             return
@@ -396,15 +397,19 @@ def collect_data_via_excel_rss(tickers: list, interval: str, limit_bars: int, lo
             for attempt in range(max_batch_attempts):
                 if attempt in (1, 2):
                     log_func(f"    🔄 [軽いリトライ {attempt}/2] 数式を一旦クリアして再要求します...")
-                    clear_sheet_formulas(ws, N * col_step, wait_normal=2.0, wait_busy=3.0)
+                    clear_sheet_formulas(ws, N * col_step, wait_normal=7.0, wait_busy=10.0)
                 elif attempt == 3:
                     log_func("    🔄 [重いリトライ] シートを作り直して再要求します...")
+                    was_busy = _com_busy_detected
                     delete_worksheet(ws, max_total_cols)
                     ws = None
-                    time.sleep(1.0)
+                    wait_sec = 25.0 if (was_busy or _com_busy_detected) else 15.0
+                    _com_busy_detected = False
+                    log_func(f"    ⏳ RSS通信リセットのため {wait_sec:.0f}秒 待機中...")
+                    time.sleep(wait_sec)
                     ws = execute_com_safely(add_sheet_once)
                     wait_for_excel_ready(excel)
-                    time.sleep(1.0)
+                    time.sleep(2.0)
 
                 def write_formulas():
                     ws.Range(ws.Cells(1, 1), ws.Cells(1, N * col_step)).Value = formulas_row
@@ -555,7 +560,7 @@ def collect_data_via_excel_rss(tickers: list, interval: str, limit_bars: int, lo
             # 最終バッチ以外はシートを消さず、数式クリア＆待機のみで次のバッチへ引き継ぐ
             if batch_num < total_batches:
                 log_func("    🧹 バッチ数式をクリアし、次のバッチに備えて待機中...")
-                clear_sheet_formulas(ws, N * col_step, wait_normal=1.5, wait_busy=2.5)
+                clear_sheet_formulas(ws, N * col_step, wait_normal=4.0, wait_busy=6.0)
 
             gc.collect()
 
@@ -631,7 +636,11 @@ def main():
         wb = execute_com_safely(create_wb)
 
         # 1. 各時間足の株価データを順次収集（※エラー時はフェイルファストで即時停止）
-        for interval in TIMEFRAMES:
+        for idx, interval in enumerate(TIMEFRAMES):
+            if idx > 0:
+                log(f"⏳ 次の時間足（{interval}）へ移行する前に、RSS通信の安定化のため 12.0秒 待機します...")
+                time.sleep(12.0)
+
             log(f"⏱️ 【{interval}】のデータ収集を開始します...")
             
             ledger = load_price_db_ledger(interval, is_jp=True, is_raw=False)
